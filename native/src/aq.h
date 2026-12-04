@@ -1,0 +1,286 @@
+// 赛博鱼缸 · 原生实现（Win32 + C++ + 位图字库）
+// 与 Electron 版共用同一套行为模型；渲染改为「字形位图 + 32bpp 预乘帧缓冲 + 分层窗口」。
+#pragma once
+#define WIN32_LEAN_AND_MEAN
+#ifndef UNICODE
+#define UNICODE
+#define _UNICODE
+#endif
+#include <windows.h>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+#include <map>
+#include <algorithm>
+
+typedef uint32_t u32; // 0x00RRGGBB
+typedef uint32_t cpt; // 码点
+
+// ---------------------------------------------------------------- 网格与布局
+constexpr int COLS = 55;
+constexpr int ROWS = 22;
+constexpr int WATER_TOP = 2;
+constexpr int WATER_BOTTOM = 19;
+constexpr int SEABED_ROW = 20;
+constexpr int HUD_ROW = 21;
+
+struct Layout {
+  int cellW, cellH, pad, width, height;
+};
+Layout layoutFor(const wchar_t* name);
+
+// ---------------------------------------------------------------- 调色板（对应 app.js 的 P）
+namespace P {
+constexpr u32 frame = 0x1f8f8a, frameHi = 0x63f7e8;
+constexpr u32 fishA = 0x6ef9ff, fishB = 0xff8ada, fishC = 0xffe28a;
+constexpr u32 pellet = 0xffb347, bubble = 0x8fd8ff;
+constexpr u32 plant = 0x2fbf8f, plantDim = 0x1c6f5e;
+constexpr u32 hud = 0x9ffcff, hudWarn = 0xffc457, hudAlarm = 0xff6b6b;
+constexpr u32 seal = 0x17484d, dust = 0x1c6f74;
+constexpr u32 sand = 0x3ac4b0;
+// 螃蟹
+constexpr u32 crabClaw = 0xffb36b, crabBody = 0xff7a45, crabLeg = 0xc2643c;
+constexpr u32 crabEye = 0xffe9a8, crabEyeDim = 0xc9a06a, crabFlash = 0xffd166, crabSand = 0xa2705a;
+} // namespace P
+
+// ---------------------------------------------------------------- 生理常量（与 app.js 同值）
+constexpr double FISH_SPEED = 0.85;
+constexpr double APPETITE_FULL = 99.0;
+constexpr double DIGEST_MIN = 6, DIGEST_MAX = 12;
+constexpr double HUNGRY = 40, STARVING = 15, HUNGER_EMPTY = 0.01;
+constexpr double HUNGER_SPEED[4] = {1.0, 0.9, 0.65, 0.45};
+constexpr double HUNGER_GREY[4] = {0.0, 0.18, 0.46, 0.72};
+constexpr u32 HUNGER_GREY_TO = 0x6b8f8f;
+constexpr double CHASE_SPEED[4] = {1.9, 2.2, 2.6, 3.0};
+constexpr double SAT_DRAIN = 100.0 / (5 * 3600);
+constexpr double SAT_MOVE_DRAIN = 0.0018;
+constexpr double SAT_SCARE_COST = 0.35;
+constexpr double SAT_MAX_SPEED = 14;
+constexpr double OFFLINE_SAT_RATE = 0.1;
+constexpr double FRAME_MS = 1000.0 / 15;
+
+enum Temper { T_SHY = 0, T_STILL = 1, T_CALM = 2, T_CLOWN = 3 };
+constexpr double PET_DWELL[4] = {0.85, 0.60, 0.55, 0.45};   // shy/still/calm/clown
+constexpr double PET_HEART_GAP[4] = {0.95, 0.78, 0.85, 0.62};
+constexpr double PET_MAX_TIME = 2.5, PET_COOL = 10.0, PET_MIN_SAT = 15.0;
+constexpr double HEART_LIFE = 1.15, HEART_RISE = 1.7;
+constexpr int HEART_CAP = 12;
+constexpr double SLEEP_WEIGHT[4] = {0.8, 1.8, 2.2, 1.2}; // 按 Temper 索引
+
+// ---------------------------------------------------------------- 生物数据
+struct SpeciesDef {
+  const char* key;
+  double base, greed;
+  u32 color;
+  const char32_t* body; // 默认 body
+  int bodyLen;
+};
+extern const SpeciesDef SPECIES[4];
+
+struct BodySize { int foodMin, foodMax; double sleepK, dropK, glowK, waterK; };
+BodySize bodySizeFor(int len);
+
+// ---------------------------------------------------------------- 模型
+enum FishMode { F_CRUISE = 0, F_IDLE = 1, F_BURST = 2, F_SLEEP = 3 };
+enum Paint { PAINT_MONO = 0, PAINT_DUO = 1, PAINT_RAINBOW = 2, PAINT_CLOWN = 3 };
+
+struct Fish {
+  int id = 0;
+  Temper temper = T_CLOWN;
+  Paint paint = PAINT_CLOWN;
+  int len = 0;
+  char32_t body[12] = {};
+  u32 idCol[12] = {}; // 身份色，出生定死（跟 JS fishLookColor 一致）
+  double x = 0, y = 0;
+  int dir = 1;
+  double base = 2.4, greed = 1.25;
+  double satiety = 72;
+  FishMode mode = F_CRUISE;
+  double modeT = 3, think = 0, seed = 0;
+  double scare = 0, bumpT = 0, bumpDir = 1;
+  double petT = 0, petCool = 0, trail = 0, glowT = 0;
+  bool falling = false, returning = false;
+  double dropVy = 0, dropY = 0, scatterDir = 1, outT = 0;
+  char32_t emote = 0;
+  double emoteLife = 0, emoteT = 0;
+  int orbit = 0;
+  double restT = 0; // 吃完歇着（对应 JS 的 fullT / rest）
+};
+
+enum CrabMode { C_SLEEP = 0, C_WANDER, C_CHASE, C_FLEE, C_DODGE };
+struct Crab {
+  double x = 24, y = 18, yTarget = 18, rowT = 25;
+  int dir = 1;
+  CrabMode mode = C_WANDER;
+  double modeT = 2.5, pinch = 0, walk = 0, speed = 0, stride = 0, exciteT = 0, air = 0;
+  int puffs = 1, dodgeDir = 0;
+  bool escapeRow = false;
+};
+
+struct Plant {
+  double x = 0, h = 4, amp = 2, rate = 0.45, phase = 0, push = 0;
+  int tone = 0, buds = 0;
+};
+
+struct Pellet {
+  double x = 0, y = 0, vy = 1.6, sway = 0, age = 0;
+  bool settled = false;
+  int id = 0;
+};
+struct Bubble { double x = 0, y = 0, vy = 0, wob = 0; };
+struct Dust { double x = 0, y = 0, vy = 0, a = 0; };
+struct Heart { double x = 0, y = 0, age = 0; };
+struct Puff { double x = 0, y = 0, age = 0; };
+
+struct Model {
+  // 视图状态
+  int sizeIdx = 1; // 0 small 1 medium 2 large
+  bool dark = false;
+  bool alwaysOnTop = true;
+  bool scanline = false;
+  // 生物
+  std::vector<Fish> fish;
+  Crab crab;
+  std::vector<Plant> plants;
+  std::vector<Pellet> pellets;
+  std::vector<Bubble> bubbles;
+  std::vector<Dust> dust;
+  std::vector<Heart> hearts;
+  std::vector<Puff> puffs;
+  // 布景
+  int sandSeed = 421;
+  double t = 0;
+  double freshT = 0, pearlT = 0, surfaceKick = 0, surfaceCenter = COLS / 2.0;
+  double tilt = 0, heave = 0;
+  struct { double vx = 0, vy = 0, energy = 0; } water;
+  // 光标（格坐标）
+  struct { double x = -1, y = -1; bool inside = false; double stamp = 0; } cursor;
+  // 交互状态
+  double petHold = 0;
+  int petFishId = -1;
+  double petHeartT = 0;
+  int taggedFish = -1;
+  double tagUntil = 0;
+  // 统计（自检/基准用）
+  int feeds = 0, scares = 0, pets = 0, pinches = 0, frames = 0;
+  double lastStepMs = 0, lastPaintMs = 0;
+  double qpcFreq = 1000.0;
+  int pelletSeq = 0;
+};
+
+extern Model M;
+extern Layout L;
+
+// 工具
+double rnd(double a, double b);
+int rndi(int a, int b);
+double clampd(double v, double lo, double hi);
+u32 mixHex(u32 a, u32 b, double t);
+int hungerTier(const Fish& f);
+u32 satToneOf(double sat);
+int satTierOf(double sat);
+double tankSat();
+double lowestSat();
+
+// 模拟
+void simInit(bool fresh);
+void simStep(double dt);
+void addFish(int temperOrMinus1, double satiety);
+void spawnPellet(double x, double y);
+void spawnBubble(double x, double y);
+void clickAt(double col, double row);   // 格坐标
+void feedAt(double col, double row);
+void scareFish(Fish& f);
+void pinchCrab();
+void pourAll();
+void stirWater(double power);
+void seedPlants();
+void seedDust();
+Fish* fishAt(int col, int row);
+bool crabAt(int col, int row);
+bool teasingCrab();
+
+// 存档
+bool stateLoad();
+void stateSave();
+extern int winX, winY;
+
+// ---------------------------------------------------------------- 位图字库
+struct Glyph {
+  int w = 0, h = 0, adv = 0;
+  std::vector<uint8_t> a; // w*h 覆盖度 0~255
+};
+
+// 预烘焙的辉光：字形覆盖度做高斯近似模糊后的掩码（每 字形×半径 只算一次）
+struct Glow {
+  int w = 0, h = 0, r = 0;
+  std::vector<uint8_t> a;
+};
+class Atlas {
+public:
+  int cw = 0, ch = 0;   // 格宽/格高（mono）或基准高度（比例）
+  int height = 0;       // 烘焙用的字号
+  bool mono = true;
+  std::map<cpt, Glyph> g;
+  std::map<int, std::map<cpt, Glow>> glows; // 半径 → 字形 → 辉光
+  const Glyph* get(cpt cp);
+  const Glow* glow(cpt cp, int radius);
+};
+Atlas* atlasFor(int cellW, int cellH); // 等宽：一格一字
+Atlas* propAtlas(int height);          // 比例：按字形实际步进
+void fontShutdown();
+
+// ---------------------------------------------------------------- 帧缓冲
+struct FrameBuffer {
+  int w = 0, h = 0;
+  u32* px = nullptr; // 预乘 ARGB（内存序 B,G,R,A）
+  HDC dc = nullptr;
+  HBITMAP bmp = nullptr;
+  HGDIOBJ oldBmp = nullptr;
+};
+bool fbCreate(FrameBuffer& fb, int w, int h, HDC refDC);
+void fbDestroy(FrameBuffer& fb);
+inline void fbClear(FrameBuffer& fb) { memset(fb.px, 0, (size_t)fb.w * fb.h * 4); }
+void fbBlend(FrameBuffer& fb, int x, int y, u32 color, double alpha);       // over
+void fbBlendAdd(FrameBuffer& fb, int x, int y, u32 color, double alpha);    // 加法（辉光）
+void fbFillRect(FrameBuffer& fb, int x, int y, int w, int h, u32 color, double alpha);
+void fbRoundRect(FrameBuffer& fb, int x, int y, int w, int h, int r, u32 color, double alpha, bool fill);
+void fbLine(FrameBuffer& fb, int x0, int y0, int x1, int y1, u32 color, double alpha);
+void fbGlyph(FrameBuffer& fb, int x, int y, const Glyph& g, u32 color, double alpha, bool add = false);
+void fbAddMask(FrameBuffer& fb, int x, int y, const Glow& gl, u32 color, double alpha);
+void fbEllipse(FrameBuffer& fb, double cx, double cy, double rx, double ry, u32 color, double alpha);
+void fbText(FrameBuffer& fb, int x, int y, const std::u32string& s, u32 color, Atlas& at, double alpha);
+int textWidth(const std::u32string& s, Atlas& at);
+
+// 渲染
+void paint(FrameBuffer& fb);
+bool saveBmp(const FrameBuffer& fb, const wchar_t* path, u32 bg);
+
+// ---------------------------------------------------------------- 菜单与覆盖层
+enum MenuId {
+  MI_STATUS = 0, MI_FEED, MI_ADD, MI_REMOVE, MI_FRESH, MI_PLANTS,
+  MI_SIZE, MI_THEME, MI_SCANLINE, MI_TOP, MI_HELP, MI_QUIT, MI_COUNT
+};
+struct MenuState {
+  bool open = false;
+  int hover = -1;   // 行索引
+  int hoverSub = -1; // 行内选项（尺寸那一行的三个圆点）
+  double openedAt = 0;
+};
+extern MenuState MENU;
+extern bool g_helpOpen;
+extern bool g_statusOpen;
+extern bool g_wantQuit;
+extern bool g_wantRelayout;
+
+const wchar_t* menuLabel(int id);
+int menuHit(double px, double py, int* subOut); // 设备像素 → 项索引，-1 表示未命中
+void menuInvoke(int id);
+void menuSetSize(int idx);
+double menuWidth();
+double menuHeight();
+void drawOverlay(FrameBuffer& fb);
+int statusPanelRows(); // 状态面板的行数（供自检）

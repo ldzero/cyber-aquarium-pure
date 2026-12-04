@@ -18,3 +18,8 @@ Thumbs.db
 tools/installer.iss
 tools/build-setup.ps1
 tools/uninstaller.cs
+
+# 原生版构建产物
+native/build/
+*.exe
+*.bmp

@@ -1,0 +1,539 @@
+// 原生入口：无边框置顶分层窗口（逐像素 alpha）、15fps 固定步进、鼠标交互。
+// 渲染完全走 32bpp 预乘帧缓冲 + UpdateLayeredWindow，不创建任何 GDI 控件。
+#include "aq.h"
+#include <windowsx.h>
+#include <shellapi.h>
+
+static HWND g_hwnd = nullptr;
+static FrameBuffer g_fb;
+static double g_qpf = 1000.0;
+static double g_acc = 0;
+static double g_last = 0;
+
+// 拖拽状态
+static bool g_down = false, g_dragging = false;
+static POINT g_downPt = {0, 0};
+static int g_winFromX = 0, g_winFromY = 0;
+static POINT g_lastPt = {0, 0};
+static bool g_trackingLeave = false;
+
+// 帧内耗时统计（--profile 用）
+static double g_paintMs = 0, g_presentMs = 0;
+static int g_paintN = 0;
+static int g_profileLeft = 0; // 剩余毫秒数，0 表示不统计
+
+static double qnow() {
+  LARGE_INTEGER t;
+  QueryPerformanceCounter(&t);
+  return (double)t.QuadPart;
+}
+
+static const wchar_t* sizeName(int i) {
+  return i == 0 ? L"small" : (i == 2 ? L"large" : L"medium");
+}
+
+static void enableDpiAware() {
+  HMODULE u = GetModuleHandleW(L"user32.dll");
+  typedef BOOL(WINAPI * FnCtx)(void*);
+  if (u) {
+    FnCtx ctx = (FnCtx)GetProcAddress(u, "SetProcessDpiAwarenessContext");
+    // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 == -4
+    if (ctx && ctx((void*)(intptr_t)-4)) return;
+  }
+  typedef BOOL(WINAPI * FnAware)(void);
+  if (u) {
+    FnAware aw = (FnAware)GetProcAddress(u, "SetProcessDPIAware");
+    if (aw) aw();
+  }
+}
+
+static void relayout() {
+  L = layoutFor(sizeName(M.sizeIdx));
+  fbCreate(g_fb, L.width, L.height, nullptr);
+  if (winX == INT32_MIN) {
+    RECT wa;
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    winX = wa.right - L.width - 24;
+    winY = wa.bottom - L.height - 24;
+  }
+}
+
+static void present() {
+  if (!g_hwnd) return;
+  HDC sdc = GetDC(nullptr);
+  POINT src = {0, 0}, dst = {winX, winY};
+  SIZE sz = {L.width, L.height};
+  BLENDFUNCTION bf = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+  UpdateLayeredWindow(g_hwnd, sdc, &dst, &sz, g_fb.dc, &src, 0, &bf, ULW_ALPHA);
+  ReleaseDC(nullptr, sdc);
+}
+
+
+static void setTopmost() {
+  if (!g_hwnd) return;
+  static int applied = -1;
+  int want = M.alwaysOnTop ? 1 : 0;
+  if (applied == want) return;
+  applied = want;
+  SetWindowPos(g_hwnd, want ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
+               SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+}
+
+// 客户区像素 → 整数格坐标（与原版 cellAt 一致：floor）
+static void toGrid(int mx, int my, int& gc, int& gr) {
+  gc = (int)std::floor((mx - L.pad) / (double)L.cellW);
+  gr = (int)std::floor((my - L.pad) / (double)L.cellH);
+}
+static bool inWater(int c, int r) {
+  return c >= 0 && c < COLS && r >= WATER_TOP && r <= WATER_BOTTOM;
+}
+
+// ---------------------------------------------------------------- 窗口过程
+static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+  switch (msg) {
+    case WM_ERASEBKGND:
+      return 1;
+
+    case WM_MOUSEMOVE: {
+      int mx = GET_X_LPARAM(lp), my = GET_Y_LPARAM(lp);
+      int gc, gr;
+      toGrid(mx, my, gc, gr);
+      bool moved = (gc != (int)M.cursor.x) || (gr != (int)M.cursor.y);
+      M.cursor.x = gc;
+      M.cursor.y = gr;
+      M.cursor.inside = inWater(gc, gr);
+      if (moved) M.cursor.stamp = M.t;
+
+      if (!g_trackingLeave) {
+        TRACKMOUSEEVENT tme = {sizeof(tme), TME_LEAVE, h, 0};
+        TrackMouseEvent(&tme);
+        g_trackingLeave = true;
+      }
+      if (MENU.open) {
+        int sub = -1;
+        menuHit(mx, my, &sub);
+      }
+      if (g_down) {
+        POINT cp;
+        GetCursorPos(&cp);
+        int dx = cp.x - g_downPt.x, dy = cp.y - g_downPt.y;
+        if (!g_dragging && (abs(dx) > 4 || abs(dy) > 4)) g_dragging = true;
+        if (g_dragging) {
+          winX = g_winFromX + dx;
+          winY = g_winFromY + dy;
+          int mdx = cp.x - g_lastPt.x, mdy = cp.y - g_lastPt.y;
+          double sp = std::sqrt((double)(mdx * mdx + mdy * mdy));
+          if (sp > 1.2) stirWater(std::min(1.0, sp / 46.0));
+          g_lastPt = cp;
+          present();
+        }
+      }
+      return 0;
+    }
+
+    case WM_MOUSELEAVE:
+      g_trackingLeave = false;
+      M.cursor.inside = false;
+      return 0;
+
+    case WM_LBUTTONDOWN: {
+      SetCapture(h);
+      g_down = true;
+      g_dragging = false;
+      g_downPt.x = GET_X_LPARAM(lp);
+      g_downPt.y = GET_Y_LPARAM(lp);
+      ClientToScreen(h, &g_downPt);
+      g_lastPt = g_downPt;
+      g_winFromX = winX;
+      g_winFromY = winY;
+      return 0;
+    }
+
+    case WM_LBUTTONUP: {
+      ReleaseCapture();
+      bool wasDrag = g_dragging;
+      g_down = false;
+      g_dragging = false;
+      int mx = GET_X_LPARAM(lp), my = GET_Y_LPARAM(lp);
+      if (!wasDrag) {
+        int gc, gr;
+        toGrid(mx, my, gc, gr);
+        if (MENU.open) {
+          int sub = -1;
+          int id = menuHit(mx, my, &sub);
+          MENU.open = false;
+          MENU.hover = -1;
+          MENU.hoverSub = -1;
+          if (id == MI_SIZE) menuSetSize(sub);
+          else if (id >= 0) menuInvoke(id);
+        } else if (g_helpOpen) {
+          g_helpOpen = false;
+        } else if (g_statusOpen) {
+          g_statusOpen = false;
+        } else {
+          clickAt(gc, gr);
+        }
+      }
+      return 0;
+    }
+
+    case WM_RBUTTONUP: {
+      if (g_helpOpen || g_statusOpen) {
+        g_helpOpen = false;
+        g_statusOpen = false;
+        return 0;
+      }
+      if (MENU.open) {
+        MENU.open = false;
+        MENU.hover = -1;
+        return 0;
+      }
+      int gc, gr;
+      toGrid(GET_X_LPARAM(lp), GET_Y_LPARAM(lp), gc, gr);
+      // 右键鱼：浮出 SAT 标签 4 秒；右键空白：开菜单
+      if (Fish* f = fishAt(gc, gr)) {
+        M.taggedFish = f->id;
+        M.tagUntil = M.t + 4.0;
+        return 0;
+      }
+      MENU.open = true;
+      MENU.hover = -1;
+      MENU.hoverSub = -1;
+      MENU.openedAt = M.t;
+      return 0;
+    }
+
+    case WM_TIMER: {
+      double now = qnow();
+      double dt = (now - g_last) / g_qpf;
+      g_last = now;
+      if (dt > 0.35) dt = 0.35; // 休眠/卡顿后不要一次跑太长
+      g_acc += dt;
+
+      if (MENU.open || g_helpOpen || g_statusOpen) {
+        if (GetAsyncKeyState(VK_ESCAPE) & 0x8000) {
+          MENU.open = false;
+          MENU.hover = -1;
+          g_helpOpen = false;
+          g_statusOpen = false;
+        }
+      }
+      bool stepped = false;
+      while (g_acc >= FRAME_MS / 1000.0) {
+        simStep(FRAME_MS / 1000.0);
+        g_acc -= FRAME_MS / 1000.0;
+        stepped = true;
+      }
+      if (g_wantQuit) {
+        DestroyWindow(h);
+        return 0;
+      }
+      if (g_wantRelayout) {
+        g_wantRelayout = false;
+        relayout();
+        stepped = true;
+      }
+      setTopmost();
+      // 只在真正推进了模拟帧时才重绘：定时器 8ms 一跳，画面仍是 15fps
+      if (stepped) {
+        if (g_profileLeft > 0) {
+          double a = qnow();
+          paint(g_fb);
+          double b = qnow();
+          present();
+          double c = qnow();
+          g_paintMs += (b - a) * 1000.0 / g_qpf;
+          g_presentMs += (c - b) * 1000.0 / g_qpf;
+          g_paintN++;
+          g_profileLeft -= (int)FRAME_MS;
+          if (g_profileLeft <= 0) {
+            printf("帧数 %d\n", g_paintN);
+            printf("paint(纯软件合成)   %.3f ms/帧\n", g_paintMs / g_paintN);
+            printf("present(UWL 提交)   %.3f ms/帧\n", g_presentMs / g_paintN);
+            printf("合计                %.3f ms/帧\n", (g_paintMs + g_presentMs) / g_paintN);
+            printf("每秒 CPU ≈ %.1f%% 单核（15fps 折算）\n",
+                   100.0 * 15 * (g_paintMs + g_presentMs) / g_paintN / 1000.0);
+            fflush(stdout);
+            DestroyWindow(h);
+          }
+        } else {
+          paint(g_fb);
+          present();
+        }
+      }
+      return 0;
+    }
+
+    case WM_DESTROY:
+      stateSave();
+      KillTimer(h, 1);
+      fontShutdown();
+      fbDestroy(g_fb);
+      PostQuitMessage(0);
+      return 0;
+  }
+  return DefWindowProcW(h, msg, wp, lp);
+}
+
+static bool createWindow() {
+  WNDCLASSEXW wc = {};
+  wc.cbSize = sizeof(wc);
+  wc.style = CS_HREDRAW | CS_VREDRAW;
+  wc.lpfnWndProc = WndProc;
+  wc.hInstance = GetModuleHandleW(nullptr);
+  wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+  wc.lpszClassName = L"CyberAquariumNative";
+  if (!RegisterClassExW(&wc)) return false;
+
+  DWORD ex = WS_EX_LAYERED | WS_EX_TOOLWINDOW | (M.alwaysOnTop ? WS_EX_TOPMOST : 0);
+  g_hwnd = CreateWindowExW(ex, wc.lpszClassName, L"赛博鱼缸", WS_POPUP,
+                           winX, winY, L.width, L.height, nullptr, nullptr,
+                           wc.hInstance, nullptr);
+  if (!g_hwnd) return false;
+  ShowWindow(g_hwnd, SW_SHOWNOACTIVATE);
+  present();
+  return true;
+}
+
+// ---------------------------------------------------------------- 自检 / 基准 / 截图
+static int runSelfTest() {
+  int pass = 0, fail = 0;
+  auto check = [&](bool ok, const char* what) {
+    if (ok) { pass++; printf("  ok   %s\n", what); }
+    else { fail++; printf("  FAIL %s\n", what); }
+  };
+
+  simInit(true);
+  check(M.fish.size() == 3, "初始 3 条鱼");
+  check(M.crab.mode >= C_SLEEP && M.crab.mode <= C_DODGE, "螃蟹状态合法");
+
+  double sat0 = M.fish[0].satiety;
+  size_t pf0 = M.pellets.size();
+  feedAt(20, 3);
+  check(M.pellets.size() > pf0 && M.feeds == 1, "喂食生成鱼食");
+  for (int i = 0; i < 200; ++i) simStep(FRAME_MS / 1000.0);
+  check(M.fish[0].satiety >= sat0 - 1.0, "吃食后饥饿不下降");
+
+  // 惊吓
+  double x0 = M.fish[0].x;
+  scareFish(M.fish[0]);
+  for (int i = 0; i < 12; ++i) simStep(FRAME_MS / 1000.0);
+  check(std::fabs(M.fish[0].x - x0) > 1.0, "受惊后位移");
+
+  // 夹人
+  pinchCrab();
+  check(M.crab.pinch > 0 && M.crab.mode == C_FLEE, "点螃蟹夹人逃跑");
+
+  // 换水
+  pourAll();
+  check(M.fish[0].falling, "换水后鱼下落");
+  for (int i = 0; i < 120; ++i) simStep(FRAME_MS / 1000.0);
+  check(!M.fish[0].falling, "鱼落回水中");
+
+  // 抚摸：光标压在鱼身上不动
+  M.cursor.inside = true;
+  M.cursor.stamp = M.t;
+  Fish& f = M.fish[0];
+  f.satiety = 90;
+  f.petCool = 0;
+  int hearts0 = M.pets;
+  f.mode = F_CRUISE;
+  f.modeT = 5;
+  for (int i = 0; i < 90; ++i) {
+    M.cursor.x = (int)lround(f.x + f.len / 2.0);
+    M.cursor.y = (int)lround(f.y);
+    M.cursor.stamp = M.t; // 静止
+    simStep(FRAME_MS / 1000.0);
+  }
+  // 爱心 1.15 秒就飘散，所以看累计数而不是当前数组长度
+  check(M.pets > hearts0, "抚摸出爱心");
+  check(f.petCool > 0, "摸满 2.5 秒后进冷却");
+
+  // 边界与数值
+  for (int i = 0; i < 900; ++i) simStep(FRAME_MS / 1000.0);
+  bool bounds = true, sane = true;
+  for (const Fish& fi : M.fish) {
+    if (fi.x < -40 || fi.x > COLS + 40) bounds = false;
+    if (fi.satiety < 0 || fi.satiety > 100) sane = false;
+  }
+  check(bounds, "鱼坐标未逃逸");
+  check(sane, "饥饿值在 0~100");
+
+  // 渲染一次，确保不崩
+  relayout();
+  paint(g_fb);
+  check(g_fb.px != nullptr, "帧缓冲可绘制");
+
+  printf("\n自检结果: %d 通过, %d 失败\n", pass, fail);
+  return fail ? 1 : 0;
+}
+
+static int runBench(int fishCount) {
+  simInit(true);
+  while ((int)M.fish.size() < fishCount) addFish(-1, rnd(40, 90));
+  relayout();
+  for (int i = 0; i < 30; ++i) { simStep(FRAME_MS / 1000.0); paint(g_fb); } // 预热
+  const int N = 400;
+  double stepSum = 0, paintSum = 0;
+  for (int i = 0; i < N; ++i) {
+    double a = qnow();
+    simStep(FRAME_MS / 1000.0);
+    double b = qnow();
+    paint(g_fb);
+    double c = qnow();
+    stepSum += (b - a) * 1000.0 / g_qpf;
+    paintSum += (c - b) * 1000.0 / g_qpf;
+    if (i % 90 == 0) { feedAt(rnd(8, COLS - 8), WATER_TOP + 1); stirWater(0.8); }
+  }
+  double stepMs = stepSum / N, paintMs = paintSum / N;
+  printf("网格 %dx%d  画布 %dx%d  %d 帧\n", COLS, ROWS, L.width, L.height, N);
+  printf("模拟  %.3f ms/帧\n", stepMs);
+  printf("绘制  %.3f ms/帧（含字库 blit 与合成）\n", paintMs);
+  printf("合计  %.3f ms/帧 → 15fps 预算 66.7ms 的 %.1f%%\n", stepMs + paintMs,
+         100.0 * (stepMs + paintMs) / FRAME_MS);
+  return 0;
+}
+
+// 存档往返：写盘后重新按存档初始化，检查关键字段是否保住
+static int runStateTest() {
+  int pass = 0, fail = 0;
+  auto check = [&](bool ok, const char* what) {
+    if (ok) { pass++; printf("  ok   %s\n", what); }
+    else { fail++; printf("  FAIL %s\n", what); }
+  };
+  simInit(true);
+  addFish(T_SHY, 12.5);
+  M.sizeIdx = 2;
+  M.dark = true;
+  M.scanline = true;
+  winX = 123;
+  winY = 456;
+  int n0 = (int)M.fish.size();
+  int plants0 = (int)M.plants.size();
+  stateSave();
+
+  simInit(false); // 只从存档恢复
+  check((int)M.fish.size() == n0, "鱼数量恢复");
+  check(M.sizeIdx == 2, "尺寸恢复");
+  check(M.dark && M.scanline, "主题与效果恢复");
+  check(winX == 123 && winY == 456, "窗口位置恢复");
+  bool satOk = false;
+  for (const Fish& f : M.fish) if (f.temper == T_SHY && std::fabs(f.satiety - 12.5) < 0.6) satOk = true;
+  check(satOk, "最后加的那条鱼饱和度恢复");
+  check((int)M.plants.size() == plants0, "水草恢复");
+
+  printf("\n存档往返: %d 通过, %d 失败\n", pass, fail);
+  return fail ? 1 : 0;
+}
+
+static int runShots(const wchar_t* dir) {
+  simInit(true);
+  relayout();
+  for (int i = 0; i < 260; ++i) simStep(FRAME_MS / 1000.0);
+  feedAt(18, 3.5);
+  feedAt(36, 2.5);
+  for (int i = 0; i < 20; ++i) simStep(FRAME_MS / 1000.0);
+  M.cursor.inside = true;
+  M.cursor.x = 26;
+  M.cursor.y = 8;
+
+  std::wstring p(dir);
+  u32 bg = 0xf2f5f6; // 浅色壁纸，跟原版截图可比
+  paint(g_fb);
+  saveBmp(g_fb, (p + L"\\shot-1-transparent.bmp").c_str(), bg);
+
+  M.dark = true;
+  paint(g_fb);
+  saveBmp(g_fb, (p + L"\\shot-2-dark.bmp").c_str(), bg);
+
+  M.scanline = true;
+  paint(g_fb);
+  saveBmp(g_fb, (p + L"\\shot-3-scanline.bmp").c_str(), bg);
+
+  M.scanline = false;
+  M.dark = false;
+  MENU.open = true;
+  MENU.hover = MI_ADD;
+  paint(g_fb);
+  saveBmp(g_fb, (p + L"\\shot-4-menu.bmp").c_str(), bg);
+
+  MENU.open = false;
+  g_helpOpen = true;
+  paint(g_fb);
+  saveBmp(g_fb, (p + L"\\shot-5-help.bmp").c_str(), bg);
+
+  g_helpOpen = false;
+  for (int sz = 0; sz < 3; ++sz) {
+    M.sizeIdx = sz;
+    relayout();
+    paint(g_fb);
+    saveBmp(g_fb, (p + (sz == 0 ? L"\\shot-6-small.bmp" : sz == 2 ? L"\\shot-8-large.bmp"
+                                                                  : L"\\shot-7-medium.bmp"))
+                     .c_str(),
+            bg);
+  }
+  printf("截图已写入 %ls\n", p.c_str());
+  return 0;
+}
+
+// ---------------------------------------------------------------- 入口
+int main() {
+  LARGE_INTEGER freq;
+  QueryPerformanceFrequency(&freq);
+  g_qpf = freq.QuadPart > 0 ? (double)freq.QuadPart : 1000.0;
+  g_last = qnow();
+
+  int argc = 0;
+  LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+  bool console = false;
+
+  if (argc > 1) {
+    if (!wcscmp(argv[1], L"--selftest")) {
+      console = true;
+      int rc = runSelfTest();
+      LocalFree(argv);
+      return rc;
+    }
+    if (!wcscmp(argv[1], L"--bench")) {
+      console = true;
+      int rc = runBench(argc > 2 ? _wtoi(argv[2]) : 3);
+      LocalFree(argv);
+      return rc;
+    }
+    if (!wcscmp(argv[1], L"--statetest")) {
+      console = true;
+      int rc = runStateTest();
+      LocalFree(argv);
+      return rc;
+    }
+    if (!wcscmp(argv[1], L"--profile")) {
+      console = true;
+      g_profileLeft = (argc > 2 ? _wtoi(argv[2]) : 15) * 1000;
+      // 落到正常启动流程：建窗口跑循环，统计结束后自动退出
+    }
+    if (!wcscmp(argv[1], L"--shot")) {
+      console = true;
+      int rc = runShots(argc > 2 ? argv[2] : L".");
+      LocalFree(argv);
+      return rc;
+    }
+  }
+  if (!console) {
+    HWND cw = GetConsoleWindow();
+    if (cw) ShowWindow(cw, SW_HIDE); // 双击启动时不留黑框
+  }
+  LocalFree(argv);
+
+  enableDpiAware();
+  simInit(false); // 会尝试读存档
+  relayout();
+  if (!createWindow()) return 1;
+
+  SetTimer(g_hwnd, 1, 8, nullptr);
+  MSG msg;
+  while (GetMessageW(&msg, nullptr, 0, 0)) {
+    TranslateMessage(&msg);
+    DispatchMessageW(&msg);
+  }
+  return 0;
+}

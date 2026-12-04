@@ -1,0 +1,641 @@
+// 帧缓冲与合成：全部写进预乘 ARGB 的 DIB，最后交给 UpdateLayeredWindow。
+// 场景绘制逐函数对照 renderer/app.js，字形全部走位图字库（无文本 API 调用）。
+#include "aq.h"
+
+// ---------------------------------------------------------------- 帧缓冲
+bool fbCreate(FrameBuffer& fb, int w, int h, HDC refDC) {
+  fbDestroy(fb);
+  fb.w = w; fb.h = h;
+  fb.dc = CreateCompatibleDC(refDC);
+  BITMAPINFO bi = {};
+  bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+  bi.bmiHeader.biWidth = w;
+  bi.bmiHeader.biHeight = -h;
+  bi.bmiHeader.biPlanes = 1;
+  bi.bmiHeader.biBitCount = 32;
+  bi.bmiHeader.biCompression = BI_RGB;
+  void* bits = nullptr;
+  fb.bmp = CreateDIBSection(fb.dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+  if (!fb.bmp) return false;
+  fb.px = (u32*)bits;
+  fb.oldBmp = SelectObject(fb.dc, fb.bmp);
+  fbClear(fb);
+  return true;
+}
+
+void fbDestroy(FrameBuffer& fb) {
+  if (fb.dc && fb.oldBmp) SelectObject(fb.dc, fb.oldBmp);
+  if (fb.bmp) DeleteObject(fb.bmp);
+  if (fb.dc) DeleteDC(fb.dc);
+  fb.dc = nullptr; fb.bmp = nullptr; fb.px = nullptr; fb.oldBmp = nullptr;
+}
+
+static inline void blendOver(u32& dst, u32 c, int A) {
+  if (A <= 0) return;
+  int sr = (int)((c >> 16) & 0xFF) * A / 255;
+  int sg = (int)((c >> 8) & 0xFF) * A / 255;
+  int sb = (int)(c & 0xFF) * A / 255;
+  int inv = 255 - A;
+  int dr = (dst >> 16) & 0xFF, dg = (dst >> 8) & 0xFF, db = dst & 0xFF, da = (dst >> 24) & 0xFF;
+  int r = sr + dr * inv / 255;
+  int g = sg + dg * inv / 255;
+  int b = sb + db * inv / 255;
+  int a = A + da * inv / 255;
+  dst = ((u32)a << 24) | ((u32)r << 16) | ((u32)g << 8) | (u32)b;
+}
+
+static inline void blendAdd(u32& dst, u32 c, int A) {
+  if (A <= 0) return;
+  int sr = (int)((c >> 16) & 0xFF) * A / 255;
+  int sg = (int)((c >> 8) & 0xFF) * A / 255;
+  int sb = (int)(c & 0xFF) * A / 255;
+  int dr = (dst >> 16) & 0xFF, dg = (dst >> 8) & 0xFF, db = dst & 0xFF, da = (dst >> 24) & 0xFF;
+  int r = std::min(255, dr + sr), g = std::min(255, dg + sg), b = std::min(255, db + sb);
+  int a = std::min(255, da + A);
+  dst = ((u32)a << 24) | ((u32)r << 16) | ((u32)g << 8) | (u32)b;
+}
+
+void fbBlend(FrameBuffer& fb, int x, int y, u32 color, double alpha) {
+  if (x < 0 || y < 0 || x >= fb.w || y >= fb.h) return;
+  blendOver(fb.px[(size_t)y * fb.w + x], color, (int)lround(clampd(alpha, 0, 1) * 255));
+}
+
+void fbBlendAdd(FrameBuffer& fb, int x, int y, u32 color, double alpha) {
+  if (x < 0 || y < 0 || x >= fb.w || y >= fb.h) return;
+  blendAdd(fb.px[(size_t)y * fb.w + x], color, (int)lround(clampd(alpha, 0, 1) * 255));
+}
+
+void fbFillRect(FrameBuffer& fb, int x, int y, int w, int h, u32 color, double alpha) {
+  int A = (int)lround(clampd(alpha, 0, 1) * 255);
+  for (int yy = y; yy < y + h; ++yy) {
+    if (yy < 0 || yy >= fb.h) continue;
+    for (int xx = x; xx < x + w; ++xx) {
+      if (xx < 0 || xx >= fb.w) continue;
+      blendOver(fb.px[(size_t)yy * fb.w + xx], color, A);
+    }
+  }
+}
+
+void fbEllipse(FrameBuffer& fb, double cx, double cy, double rx, double ry, u32 color, double alpha) {
+  int A = (int)lround(clampd(alpha, 0, 1) * 255);
+  int y0 = (int)std::floor(cy - ry), y1 = (int)std::ceil(cy + ry);
+  int x0 = (int)std::floor(cx - rx), x1 = (int)std::ceil(cx + rx);
+  for (int y = y0; y <= y1; ++y) {
+    if (y < 0 || y >= fb.h) continue;
+    for (int x = x0; x <= x1; ++x) {
+      if (x < 0 || x >= fb.w) continue;
+      double dx = (x + 0.5 - cx) / std::max(0.001, rx), dy = (y + 0.5 - cy) / std::max(0.001, ry);
+      if (dx * dx + dy * dy <= 1.0) blendOver(fb.px[(size_t)y * fb.w + x], color, A);
+    }
+  }
+}
+
+void fbRoundRect(FrameBuffer& fb, int x, int y, int w, int h, int r, u32 color, double alpha, bool fill) {
+  for (int yy = 0; yy < h; ++yy) {
+    for (int xx = 0; xx < w; ++xx) {
+      int dx = xx < r ? r - xx : (xx >= w - r ? xx - (w - r - 1) : 0);
+      int dy = yy < r ? r - yy : (yy >= h - r ? yy - (h - r - 1) : 0);
+      bool outside = false;
+      if (dx > 0 && dy > 0) {
+        double d = std::sqrt((double)dx * dx + (double)dy * dy);
+        outside = d > r;
+        if (fill) { if (outside) continue; }
+        else {
+          if (std::fabs(d - r) > 0.9) continue;
+        }
+      } else if (!fill) {
+        bool edge = (xx < 1 || xx >= w - 1 || yy < 1 || yy >= h - 1);
+        if (!edge) continue;
+      }
+      fbBlend(fb, x + xx, y + yy, color, alpha);
+    }
+  }
+}
+
+void fbLine(FrameBuffer& fb, int x0, int y0, int x1, int y1, u32 color, double alpha) {
+  int dx = abs(x1 - x0), sx = x0 < x1 ? 1 : -1;
+  int dy = -abs(y1 - y0), sy = y0 < y1 ? 1 : -1;
+  int err = dx + dy;
+  for (;;) {
+    fbBlend(fb, x0, y0, color, alpha);
+    if (x0 == x1 && y0 == y1) break;
+    int e2 = 2 * err;
+    if (e2 >= dy) { err += dy; x0 += sx; }
+    if (e2 <= dx) { err += dx; y0 += sy; }
+  }
+}
+
+void fbGlyph(FrameBuffer& fb, int x, int y, const Glyph& g, u32 color, double alpha, bool add) {
+  int A0 = (int)lround(clampd(alpha, 0, 1) * 255);
+  if (A0 <= 0) return;
+  for (int yy = 0; yy < g.h; ++yy) {
+    int py = y + yy;
+    if (py < 0 || py >= fb.h) continue;
+    const uint8_t* row = &g.a[(size_t)yy * g.w];
+    for (int xx = 0; xx < g.w; ++xx) {
+      int cov = row[xx];
+      if (!cov) continue;
+      int px = x + xx;
+      if (px < 0 || px >= fb.w) continue;
+      int A = cov * A0 / 255;
+      if (add) blendAdd(fb.px[(size_t)py * fb.w + px], color, A);
+      else blendOver(fb.px[(size_t)py * fb.w + px], color, A);
+    }
+  }
+}
+
+void fbAddMask(FrameBuffer& fb, int x, int y, const Glow& gl, u32 color, double alpha) {
+  int A0 = (int)lround(clampd(alpha, 0, 1) * 255);
+  if (A0 <= 0) return;
+  for (int yy = 0; yy < gl.h; ++yy) {
+    int py = y + yy;
+    if (py < 0 || py >= fb.h) continue;
+    const uint8_t* row = &gl.a[(size_t)yy * gl.w];
+    for (int xx = 0; xx < gl.w; ++xx) {
+      int cov = row[xx];
+      if (!cov) continue;
+      int px = x + xx;
+      if (px < 0 || px >= fb.w) continue;
+      blendAdd(fb.px[(size_t)py * fb.w + px], color, cov * A0 / 255);
+    }
+  }
+}
+
+void fbText(FrameBuffer& fb, int x, int y, const std::u32string& s, u32 color, Atlas& at, double alpha) {
+  int cx = x;
+  for (cpt cp : s) {
+    const Glyph* g = at.get(cp);
+    if (g) {
+      fbGlyph(fb, cx, y, *g, color, alpha);
+      cx += g->adv;
+    }
+  }
+}
+
+int textWidth(const std::u32string& s, Atlas& at) {
+  int w = 0;
+  for (cpt cp : s) {
+    const Glyph* g = at.get(cp);
+    if (g) w += g->adv;
+  }
+  return w;
+}
+
+// ---------------------------------------------------------------- 字符网格
+namespace {
+struct Cell { char32_t ch = 0; u32 col = 0xffffff; bool outline = true; };
+Cell g_buf[ROWS * COLS];
+
+inline void put(int c, int r, char32_t ch, u32 col, bool outline = true) {
+  if (c < 0 || c >= COLS || r < 0 || r >= ROWS) return;
+  Cell& cell = g_buf[r * COLS + c];
+  cell.ch = ch; cell.col = col; cell.outline = outline;
+}
+inline void putText(int c, int r, const std::u32string& s, u32 col) {
+  for (size_t i = 0; i < s.size(); ++i) put(c + (int)i, r, s[i], col, false);
+}
+inline void clearGrid() {
+  for (int i = 0; i < ROWS * COLS; ++i) { g_buf[i].ch = 0; g_buf[i].outline = true; }
+}
+} // namespace
+
+// ---------------------------------------------------------------- 场景数据
+static const char32_t SURF_GLYPHS[6] = {U'~', U'-', U'~', U'\'', U'~', U'`'};
+
+// 水草配色（对应 PLANT_TONES）
+struct Tone { u32 color, dim; };
+static const Tone PLANT_TONES[4] = {
+  {0x2fbf8f, 0x1c6f5e},
+  {0x3fae7c, 0x1f6a55},
+  {0x4fbf95, 0x276e56},
+  {0x2fa9a0, 0x1b5f5c},
+};
+
+// 小丑鱼条纹 / 彩虹 / 强调色
+static const u32 CLOWN_BANDS[7] = {0xff2d00, 0xffe9a8, 0xff5a00, 0xff7a00, 0xffe9a8, 0x240800, 0xff8a1f};
+
+// ---------------------------------------------------------------- 水面
+static void drawSurface() {
+  double s = M.t * 2.1;
+  for (int c = 2; c < COLS - 2; ++c) {
+    double p = c - s;
+    double jitter = std::sin(c * 12.9898 + 78.233) * 43758.5453;
+    double j = jitter - std::floor(jitter);
+    double base = std::sin(p * 0.52) + std::sin(p * 1.63 + 1.2) * 0.55 + std::sin(p * 0.27 + 4.1) * 0.85;
+    double tilt = M.tilt * ((c - COLS / 2.0) / (COLS / 2.0));
+    double kick = M.surfaceKick;
+    double dx = c - M.surfaceCenter;
+    double env = kick > 0 ? kick * std::exp(-(dx * dx) / 36.0) : 0;
+    double n = base + tilt + M.heave + (j - 0.5) * 0.9 * (1 + env * 1.1) +
+               std::sin(M.t * 9 + c * 1.3) * env * 0.6;
+
+    if (n > 0.6) put(c, WATER_TOP, SURF_GLYPHS[c % 6], 0x2a8f8a);
+    else if (n > 0.2) put(c, WATER_TOP, SURF_GLYPHS[(c * 5 + 1) % 6], 0x1c5f63);
+
+    double q = p + 3.1;
+    double n2 = std::sin(q * 0.52) + std::sin(q * 1.63 + 1.2) * 0.55 + std::sin(q * 0.27 + 4.1) * 0.85 +
+                (j - 0.5) * 0.9 + M.heave * 0.7;
+    if (n2 > 0.95) put(c, WATER_TOP + 1, SURF_GLYPHS[(c * 3 + 1) % 6], 0x174d52);
+  }
+}
+
+static void drawDust() {
+  for (const Dust& d : M.dust) put((int)lround(d.x), (int)lround(d.y), U'\u00B7', P::dust);
+}
+
+// 水草：摆动集中在梢部，逐行相位差很小，才像被水推着弯
+static void drawPlants() {
+  for (const Plant& pl : M.plants) {
+    const Tone& tn = PLANT_TONES[(pl.tone >= 0 && pl.tone < 4) ? pl.tone : 0];
+    u32 plantColor = tn.color;
+    u32 plantDim = mixHex(tn.dim, plantColor, 0.3);
+    int h = (int)lround(pl.h);
+    for (int k = 0; k < h; ++k) {
+      double t = (k + 1) / (double)h;
+      double wave = std::sin(M.t * pl.rate + pl.phase - k * 0.3) * pl.amp * t;
+      int off = (int)lround(wave + pl.push * std::pow(t, 1.15));
+      int r = SEABED_ROW - 1 - k;
+      int idx = off > 0 ? 2 : (off < 0 ? 1 : 0);
+      char32_t ch = k == 0 ? U'|' : (idx == 0 ? U'|' : (idx == 2 ? U')' : U'('));
+      if (pl.buds && k == h - 1) ch = U'\u00B0';
+      put((int)lround(pl.x) + off, r, ch, t < 0.45 ? plantDim : plantColor);
+    }
+  }
+}
+
+// ---------------------------------------------------------------- 螃蟹
+// 三行 9 格：钳子 V / 壳 (_^_) 与折角腿 _/ \_ / 脚 v
+struct CrabGlyph { int c, r; char32_t ch; u32 col; };
+static std::vector<CrabGlyph> g_crabGlyphs;
+
+static void drawCrab() {
+  g_crabGlyphs.clear();
+  const Crab& cr = M.crab;
+  int x = (int)lround(cr.x);
+  int y = (int)lround(cr.y - cr.air);
+  bool asleep = cr.mode == C_SLEEP && cr.pinch <= 0;
+  int by = asleep ? y + 1 : y;
+  bool pinching = cr.pinch > 0;
+  bool snap = ((int)(cr.pinch * 16)) % 2 == 1;
+  bool blink = !pinching && ((int)(M.t * 3.2 + 2)) % 9 == 3;
+  bool flail = ((int)(M.t * 8)) % 2 == 0;
+
+  u32 crabBody = P::crabBody;
+  u32 crabLeg = mixHex(P::crabLeg, crabBody, 0.3);
+  u32 crabClaw = mixHex(P::crabClaw, crabBody, 0.3);
+  u32 clawFlash = mixHex(P::crabFlash, crabBody, 0.2);
+  u32 crabEye = mixHex(P::crabEye, crabBody, 0.15);
+  u32 crabEyeDim = mixHex(P::crabEyeDim, crabBody, 0.2);
+
+  char32_t left = U'V', right = U'V';
+  if (asleep) { left = U'>'; right = U'<'; }
+  else if (pinching) { left = snap ? U'>' : U'V'; right = snap ? U'<' : U'V'; }
+  else if (cr.mode == C_CHASE) {
+    bool towardLeft = M.cursor.inside && M.cursor.x < x + 4.5;
+    left = towardLeft ? U'<' : U'V';
+    right = towardLeft ? U'V' : U'>';
+  } else if (cr.mode == C_FLEE) {
+    left = flail ? U'\\' : U'/';
+    right = flail ? U'/' : U'\\';
+  }
+  u32 clawCo = pinching ? clawFlash : crabClaw;
+
+  auto gl = [&](int gx, int gy, char32_t ch, u32 color) {
+    put(gx, gy, ch, color);
+    g_crabGlyphs.push_back({gx, gy, ch, color});
+  };
+
+  gl(x, by, U'_', crabLeg);
+  gl(x + 1, by, U'/', crabLeg);
+  gl(x + 7, by, U'\\', crabLeg);
+  gl(x + 8, by, U'_', crabLeg);
+  gl(x + 2, by, U'(', crabBody);
+  gl(x + 3, by, U'_', crabBody);
+  gl(x + 4, by, U'^', crabBody);
+  gl(x + 5, by, U'_', crabBody);
+  gl(x + 6, by, U')', crabBody);
+  gl(x, by - 1, left, clawCo);
+  gl(x + 8, by - 1, right, clawCo);
+  if (asleep) {
+    gl(x + 3, by - 1, U'-', crabEyeDim);
+    gl(x + 5, by - 1, U'-', crabEyeDim);
+  } else if (!blink) {
+    gl(x + 3, by - 1, U'.', crabEye);
+    gl(x + 5, by - 1, U'.', crabEye);
+  }
+  if (!asleep) {
+    bool stepping = std::fabs(cr.speed) > 0.15;
+    bool stepPhase = ((int)cr.stride) % 2 == 0;
+    gl(x + 2, by + 1, (stepping && stepPhase) ? U'\'' : U'v', crabLeg);
+    gl(x + 6, by + 1, (stepping && !stepPhase) ? U'\'' : U'v', crabLeg);
+  }
+}
+
+// ---------------------------------------------------------------- 鱼
+static u32 fishLookColor(const Fish& f, int i) {
+  if (f.paint == PAINT_CLOWN) return CLOWN_BANDS[std::min(6, i)];
+  return f.idCol[std::min(11, i)];
+}
+
+static u32 fishCharColor(const Fish& f, int i) {
+  if (f.scare > 0) return 0xffffff;
+  u32 c = fishLookColor(f, i);
+  double grey = HUNGER_GREY[hungerTier(f)];
+  return grey > 0 ? mixHex(c, HUNGER_GREY_TO, grey) : c;
+}
+
+// 朝向翻转：字符表镜像 + 整串倒序
+static void mirrorBody(const Fish& f, char32_t* out) {
+  for (int i = 0; i < f.len; ++i) {
+    char32_t ch = f.body[f.len - 1 - i];
+    if (ch == U'<') ch = U'>';
+    else if (ch == U'>') ch = U'<';
+    else if (ch == U'(') ch = U')';
+    else if (ch == U')') ch = U'(';
+    out[i] = ch;
+  }
+}
+
+static void composeFish() {
+  char32_t body[12];
+  for (const Fish& f : M.fish) {
+    bool asleep = f.mode == F_SLEEP;
+    int c0 = (int)lround(f.x);
+    int r = (int)lround(f.y);
+    const char32_t* b = f.body;
+    if (f.dir < 0) { mirrorBody(f, body); b = body; }
+    for (int i = 0; i < f.len; ++i) put(c0 + i, r, b[i], fishCharColor(f, i));
+    if (asleep) put(c0 + f.len + 1, r - 1, ((int)(M.t * 0.8) % 2 == 0) ? U'z' : U'Z', 0x2f8e89);
+    if (f.emote && f.emoteLife > 0) {
+      double k = std::min(1.0, f.emoteLife / 1.2);
+      put(c0 + f.len / 2, r - 1, f.emote, mixHex(0x2b4a4a, 0xc9f7f2, k));
+    }
+  }
+}
+
+static void drawHud() {
+  double avg = tankSat();
+  double low = lowestSat();
+  int tier = satTierOf(low);
+  u32 c1 = tier >= 2 ? P::hudAlarm : (tier == 1 ? 0xb98a4a : 0x2f8e89);
+  putText(2, HUD_ROW, U"SAT AVG", c1);
+  // 数字是平均值；颜色和闪动跟最低的那条鱼走
+  std::u32string pct;
+  int v = (int)lround(avg);
+  if (v >= 100) pct.push_back(U'1'), pct.push_back(U'0'), pct.push_back(U'0');
+  else {
+    if (v >= 10) pct.push_back((char32_t)(U'0' + v / 10));
+    pct.push_back((char32_t)(U'0' + v % 10));
+  }
+  pct.push_back(U'%');
+  putText(10, HUD_ROW, pct, satToneOf(low));
+  std::u32string tail = U"><> \u00D7 ";
+  tail.push_back((char32_t)(U'0' + (int)M.fish.size()));
+  putText(COLS - 2 - (int)tail.size(), HUD_ROW, tail, 0x2f8e89);
+}
+
+static void compose() {
+  clearGrid();
+  drawSurface();
+  drawDust();
+  drawPlants();
+  for (const Pellet& p : M.pellets) {
+    bool fade = p.age > 42 && ((int)(M.t * 4) % 2 == 0);
+    put((int)lround(p.x), (int)lround(p.y), fade ? U'\u00B7' : U'*', P::pellet);
+  }
+  for (const Bubble& b : M.bubbles)
+    put((int)lround(b.x), (int)lround(b.y), b.y < WATER_TOP + 2 ? U'o' : U'\u00B0', P::bubble);
+  composeFish();
+  for (const Heart& h : M.hearts) {
+    double k = h.age / HEART_LIFE;
+    put((int)lround(h.x), (int)lround(h.y), U'\u2665', mixHex(0xd93a78, 0xffe4ef, std::min(0.85, k)), false);
+  }
+  for (const Puff& p : M.puffs) put((int)lround(p.x), (int)lround(p.y), U'\u00B7', P::crabSand);
+  drawCrab();
+  drawHud();
+}
+
+// ---------------------------------------------------------------- 缸内背景
+static void drawBackdrop(FrameBuffer& fb) {
+  int x = L.pad - 4;
+  int right = L.pad + COLS * L.cellW + 4;
+  int waterTop = L.pad + WATER_TOP * L.cellH;
+  int bottom = L.pad + ROWS * L.cellH + 4;
+  // 深色主题：整块缸内铺底色 rgba(6,20,23,0.78)，跟原版 shell.background 一致
+  if (M.dark) {
+    fbRoundRect(fb, x, L.pad - 4, right - x, bottom - (L.pad - 4), 7, 0x061417, 0.78, true);
+  }
+  // 水面以下铺一层很淡的水色，越深越重（深色主题更重）
+  double a0 = M.dark ? 0.055 : 0.015;
+  double a1 = M.dark ? 0.27 : 0.14;
+  u32 col = M.dark ? 0x08262d : 0x0a2c32;
+  for (int y = waterTop; y < bottom; ++y) {
+    double k = (double)(y - waterTop) / std::max(1, bottom - waterTop);
+    double a = a0 + (a1 - a0) * (k * k * 0.5 + k * 0.5);
+    fbFillRect(fb, x, y, right - x, 1, col, a);
+  }
+  fbLine(fb, x, waterTop, right - 1, waterTop, M.dark ? 0x82fff4 : 0x78fff4, M.dark ? 0.16 : 0.08);
+}
+
+// ---------------------------------------------------------------- 沙床
+static void drawSand(FrameBuffer& fb) {
+  int x0 = L.pad + 1, x1 = L.pad + COLS * L.cellW - 1;
+  double baseY = L.pad + 19.0 * L.cellH;
+  int bottom = L.pad + HUD_ROW * L.cellH;
+  int seed = M.sandSeed ? M.sandSeed : 1;
+  double ph1 = (seed % 97) * 0.13, ph2 = (seed % 53) * 0.21;
+
+  std::vector<int> ridge(x1 - x0 + 1);
+  for (int x = x0; x <= x1; ++x) {
+    double t = (double)(x - x0) / std::max(1, x1 - x0);
+    double y = baseY + std::sin(t * 11 + 1.3 + ph1) * L.cellH * 0.22 + std::sin(t * 27 + ph2) * L.cellH * 0.1;
+    ridge[x - x0] = (int)lround(y);
+  }
+  // 竖向渐变：沙面 0.30 / 中段 0.22 / 缸底 0.06
+  for (int x = x0; x <= x1; ++x) {
+    int ry = ridge[x - x0];
+    for (int y = ry; y < bottom; ++y) {
+      double k = (double)(y - ry) / std::max(1, bottom - ry);
+      u32 col; double a;
+      if (k < 0.55) {
+        double u = k / 0.55;
+        col = mixHex(0x3ac4b0, 0x22827a, u);
+        a = 0.30 + (0.22 - 0.30) * u;
+      } else {
+        double u = (k - 0.55) / 0.45;
+        col = mixHex(0x22827a, 0x0a3c3c, u);
+        a = 0.22 + (0.06 - 0.22) * u;
+      }
+      fbBlend(fb, x, y, col, a);
+    }
+    fbBlend(fb, x, ry, 0x82fadc, 0.38); // 沙脊高光
+  }
+  // 石子
+  auto fr = [](double v) { return v - std::floor(v); };
+  for (int i = 0; i < 5; ++i) {
+    double r1 = fr(std::sin(seed * 12.9898 + i * 78.233) * 43758.5453);
+    double r2 = fr(std::sin(seed * 39.3467 + i * 11.135) * 24634.6345);
+    double cx = x0 + (x1 - x0) * (0.12 + r1 * 0.78);
+    double cy = baseY + (bottom - baseY) * (0.48 + r2 * 0.42);
+    fbEllipse(fb, cx, cy, 2.6, 1.3, 0x104e4a, 0.32);
+  }
+}
+
+// ---------------------------------------------------------------- 辉光
+static void drawGlow(FrameBuffer& fb) {
+  Atlas* at = atlasFor(L.cellW, L.cellH);
+  int R = std::max(4, (int)lround(L.cellW * 1.1));
+  char32_t body[12];
+  for (const Fish& f : M.fish) {
+    int c0 = (int)lround(f.x), r = (int)lround(f.y);
+    const char32_t* b = f.body;
+    if (f.dir < 0) { mirrorBody(f, body); b = body; }
+    // 受惊时整条鱼炸白
+    double burst = f.scare > 0 ? 1.0 : 0.0;
+    for (int i = 0; i < f.len; ++i) {
+      const Glow* g = at->glow(b[i], R);
+      if (!g) continue;
+      u32 col = burst > 0 ? 0xfff0b8 : fishCharColor(f, i);
+      int bx = L.pad + (c0 + i) * L.cellW - R;
+      int by = L.pad + r * L.cellH - R;
+      fbAddMask(fb, bx, by, *g, col, burst > 0 ? 0.50 : 0.32);
+    }
+  }
+  // 螃蟹统一暖橙
+  for (const CrabGlyph& g : g_crabGlyphs) {
+    const Glow* gl = at->glow(g.ch, std::max(4, (int)lround(L.cellW * 1.15)));
+    if (!gl) continue;
+    int bx = L.pad + g.c * L.cellW - gl->r;
+    int by = L.pad + g.r * L.cellH - gl->r;
+    fbAddMask(fb, bx, by, *gl, 0xff8a4a, 0.40);
+  }
+}
+
+// ---------------------------------------------------------------- 网格与边框
+static void drawGridInto(FrameBuffer& fb) {
+  Atlas* at = atlasFor(L.cellW, L.cellH);
+  // 描边：浅色壁纸下也读得清（只对需要描边的字形，整格下移 1px）
+  for (int r = 0; r < ROWS; ++r) {
+    for (int c = 0; c < COLS; ++c) {
+      const Cell& cell = g_buf[r * COLS + c];
+      if (!cell.ch || !cell.outline) continue;
+      const Glyph* g = at->get(cell.ch);
+      if (g) fbGlyph(fb, L.pad + c * L.cellW, L.pad + r * L.cellH + 1, *g, 0x02080b, 0.62);
+    }
+  }
+  for (int r = 0; r < ROWS; ++r) {
+    for (int c = 0; c < COLS; ++c) {
+      const Cell& cell = g_buf[r * COLS + c];
+      if (!cell.ch) continue;
+      const Glyph* g = at->get(cell.ch);
+      if (g) fbGlyph(fb, L.pad + c * L.cellW, L.pad + r * L.cellH, *g, cell.col, 1.0);
+    }
+  }
+}
+
+static void drawFrameInto(FrameBuffer& fb) {
+  int x = L.pad - 6, y = L.pad - 6;
+  int w = COLS * L.cellW + 11, h = ROWS * L.cellH + 11;
+  fbRoundRect(fb, x, y, w, h, 9, 0x2dbeba, 0.95, false);
+  fbRoundRect(fb, x + 3, y + 3, w - 6, h - 6, 6, 0x78fff4, 0.16, false);
+  int Lc = 10;
+  fbLine(fb, x, y, x + Lc, y, 0x96fff8, 0.8);
+  fbLine(fb, x, y, x, y + Lc, 0x96fff8, 0.8);
+  fbLine(fb, x + w, y, x + w - Lc, y, 0x96fff8, 0.8);
+  fbLine(fb, x + w, y, x + w, y + Lc, 0x96fff8, 0.8);
+  fbLine(fb, x, y + h, x + Lc, y + h, 0x96fff8, 0.8);
+  fbLine(fb, x, y + h, x, y + h - Lc, 0x96fff8, 0.8);
+  fbLine(fb, x + w, y + h, x + w - Lc, y + h, 0x96fff8, 0.8);
+  fbLine(fb, x + w, y + h, x + w, y + h - Lc, 0x96fff8, 0.8);
+}
+
+// ---------------------------------------------------------------- 静态层缓存
+// 缸底色与沙床只跟（尺寸, 主题, sandSeed）有关，烘一张离屏图，每帧 memcpy 过来。
+static FrameBuffer g_bg;
+static int g_bgW = -1, g_bgH = -1, g_bgSeed = -1;
+static bool g_bgDark = false;
+
+static bool ensureBackdrop(int w, int h) {
+  bool dirty = (g_bgW != w || g_bgH != h || g_bgSeed != M.sandSeed || g_bgDark != M.dark);
+  if (!dirty) return true;
+  if (!fbCreate(g_bg, w, h, nullptr)) return false;
+  drawBackdrop(g_bg);
+  drawSand(g_bg);
+  g_bgW = w; g_bgH = h; g_bgSeed = M.sandSeed; g_bgDark = M.dark;
+  return true;
+}
+
+// ---------------------------------------------------------------- 主绘制
+void paint(FrameBuffer& fb) {
+  LONGLONG t0 = 0;
+  QueryPerformanceCounter((LARGE_INTEGER*)&t0);
+  fbClear(fb);
+
+  // 静态背景（含沙床）一次拷贝即可；沙床在字符层之下，视觉与原版等价
+  if (ensureBackdrop(fb.w, fb.h)) {
+    for (int y = 0; y < fb.h; ++y)
+      memcpy(fb.px + (size_t)y * fb.w, g_bg.px + (size_t)y * g_bg.w, (size_t)fb.w * 4);
+  } else {
+    drawBackdrop(fb);
+    drawSand(fb);
+  }
+  compose();
+  drawGlow(fb);
+  drawGridInto(fb);
+  drawFrameInto(fb); // 最后画边框：鱼游出缸时从框线后面消失
+  drawOverlay(fb);   // 菜单/手册/状态面板画在最上层
+
+  if (M.scanline) {
+    for (int y = 0; y < fb.h; y += 3)
+      for (int x = 0; x < fb.w; ++x) blendOver(fb.px[(size_t)y * fb.w + x], 0x000000, 40);
+    for (int y = 0; y < fb.h; ++y)
+      for (int x = 0; x < fb.w; ++x) {
+        u32& p = fb.px[(size_t)y * fb.w + x];
+        int a = (p >> 24) & 0xFF;
+        if (!a) continue;
+        int r = (p >> 16) & 0xFF, g = (p >> 8) & 0xFF, b = p & 0xFF;
+        p = ((u32)a << 24) | ((u32)std::min(255, r * 11 / 10) << 16) | ((u32)g << 8) |
+            (u32)std::min(255, b * 11 / 10);
+      }
+  }
+
+  LONGLONG t1 = 0;
+  QueryPerformanceCounter((LARGE_INTEGER*)&t1);
+  if (M.frames > 0) M.lastPaintMs = (t1 - t0) * 1000.0 / M.qpcFreq;
+}
+
+bool saveBmp(const FrameBuffer& fb, const wchar_t* path, u32 bg) {
+  BITMAPFILEHEADER fh = {};
+  BITMAPINFOHEADER ih = {};
+  int rowBytes = (fb.w * 3 + 3) & ~3;
+  ih.biSize = sizeof(ih);
+  ih.biWidth = fb.w;
+  ih.biHeight = fb.h;
+  ih.biPlanes = 1;
+  ih.biBitCount = 24;
+  ih.biCompression = BI_RGB;
+  ih.biSizeImage = rowBytes * fb.h;
+  fh.bfType = 0x4D42;
+  fh.bfOffBits = sizeof(fh) + sizeof(ih);
+  fh.bfSize = fh.bfOffBits + ih.biSizeImage;
+  FILE* f = _wfopen(path, L"wb");
+  if (!f) return false;
+  fwrite(&fh, sizeof(fh), 1, f);
+  fwrite(&ih, sizeof(ih), 1, f);
+  std::vector<uint8_t> row(rowBytes, 0);
+  for (int y = fb.h - 1; y >= 0; --y) {
+    for (int x = 0; x < fb.w; ++x) {
+      u32 p = fb.px[(size_t)y * fb.w + x];
+      int a = (p >> 24) & 0xFF;
+      int r = (p >> 16) & 0xFF, g = (p >> 8) & 0xFF, b = p & 0xFF;
+      int br = (bg >> 16) & 0xFF, bgc = (bg >> 8) & 0xFF, bb = bg & 0xFF;
+      int inv = 255 - a;
+      row[x * 3 + 0] = (uint8_t)std::min(255, b + bb * inv / 255);
+      row[x * 3 + 1] = (uint8_t)std::min(255, g + bgc * inv / 255);
+      row[x * 3 + 2] = (uint8_t)std::min(255, r + br * inv / 255);
+    }
+    fwrite(row.data(), rowBytes, 1, f);
+  }
+  fclose(f);
+  return true;
+}

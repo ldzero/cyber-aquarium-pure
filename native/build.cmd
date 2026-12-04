@@ -1,0 +1,32 @@
+@echo off
+rem 原生版构建：Win32 + C++17 + 位图字库，产物为单文件 exe（静态链接，无运行时依赖）
+rem 依赖：MinGW-w64 g++（PATH 里能找到即可）
+setlocal
+cd /d "%~dp0"
+if not exist build mkdir build
+
+echo [1/3] 编译主程序...
+g++ -std=c++17 -O2 -DUNICODE -D_UNICODE -fno-exceptions -fno-rtti ^
+    src\main.cpp src\sim.cpp src\draw.cpp src\font.cpp src\menu.cpp ^
+    -o build\cyber-aquarium.exe ^
+    -lgdi32 -luser32 -lshell32 -static -s
+if errorlevel 1 goto :fail
+
+echo [2/3] 编译截图工具（开发用）...
+g++ -std=c++17 -O2 tools\screenshot.cpp -o build\screenshot.exe -lgdi32 -luser32 -static -s
+if errorlevel 1 goto :fail
+
+echo [3/3] 完成
+for %%F in (build\cyber-aquarium.exe) do echo     主程序 %%~zF 字节
+echo.
+echo 直接双击 build\cyber-aquarium.exe，或命令行参数：
+echo   --selftest            跑 13 项交互回归
+echo   --statetest           存档写入/读取往返
+echo   --bench [鱼数]         纯合成基准（不含窗口提交）
+echo   --profile [秒]         真机窗口下分项计时（paint / present）
+echo   --shot ^<目录^>          导出各状态截图
+exit /b 0
+
+:fail
+echo 编译失败
+exit /b 1
