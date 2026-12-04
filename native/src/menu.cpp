@@ -42,6 +42,7 @@ static const Item ITEMS[] = {
   {R_SEP, 0, nullptr},
   {R_ACTION, MI_THEME,    L"主题设置"},
   {R_ACTION, MI_SCANLINE, L"扫描线"},
+  {R_ACTION, MI_PIXELFISH,L"像素鱼"},
   {R_ACTION, MI_TOP,      L"总在最前"},
   {R_SEP, 0, nullptr},
   {R_ACTION, MI_HELP,     L"用户手册"},
@@ -59,6 +60,7 @@ static const wchar_t* valueOf(int id) {
   switch (id) {
     case MI_THEME: return M.dark ? L"深色" : L"透明";
     case MI_SCANLINE: return M.scanline ? L"开" : L"关";
+    case MI_PIXELFISH: return M.pixelFish ? L"像素" : L"字符";
     case MI_TOP: return M.alwaysOnTop ? L"开" : L"关";
     default: return L"";
   }
@@ -199,6 +201,7 @@ void menuInvoke(int id) {
     case MI_PLANTS: seedPlants(); seedDust(); break;
     case MI_THEME: M.dark = !M.dark; break;
     case MI_SCANLINE: M.scanline = !M.scanline; break;
+    case MI_PIXELFISH: M.pixelFish = !M.pixelFish; break;
     case MI_TOP: M.alwaysOnTop = !M.alwaysOnTop; break;
     case MI_HELP: g_helpOpen = true; break;
     case MI_QUIT: g_wantQuit = true; break;

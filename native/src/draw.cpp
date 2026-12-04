@@ -183,19 +183,21 @@ int textWidth(const std::u32string& s, Atlas& at) {
 
 // ---------------------------------------------------------------- 字符网格
 namespace {
-struct Cell { char32_t ch = 0; u32 col = 0xffffff; bool outline = true; };
+// lay=0 背景层（水面/浮尘/远草/鱼食/远气泡），lay=1 前景层（近草/近气泡/爱心/螃蟹）。
+// 像素鱼要插在这两层之间，才能继续被前景水草挡住——「鱼从草后穿过」的纵深感不能丢。
+struct Cell { char32_t ch = 0; u32 col = 0xffffff; bool outline = true; int lay = 0; };
 Cell g_buf[ROWS * COLS];
 
-inline void put(int c, int r, char32_t ch, u32 col, bool outline = true) {
+inline void put(int c, int r, char32_t ch, u32 col, bool outline = true, int lay = 0) {
   if (c < 0 || c >= COLS || r < 0 || r >= ROWS) return;
   Cell& cell = g_buf[r * COLS + c];
-  cell.ch = ch; cell.col = col; cell.outline = outline;
+  cell.ch = ch; cell.col = col; cell.outline = outline; cell.lay = lay;
 }
 inline void putText(int c, int r, const std::u32string& s, u32 col) {
   for (size_t i = 0; i < s.size(); ++i) put(c + (int)i, r, s[i], col, false);
 }
 inline void clearGrid() {
-  for (int i = 0; i < ROWS * COLS; ++i) { g_buf[i].ch = 0; g_buf[i].outline = true; }
+  for (int i = 0; i < ROWS * COLS; ++i) { g_buf[i].ch = 0; g_buf[i].outline = true; g_buf[i].lay = 0; }
 }
 } // namespace
 
@@ -275,13 +277,14 @@ static void drawPlants(int layer) {
         if (pl.buds) ch = pl.kind == 2 ? U'\u00B0' : U'*';
         else if (pl.kind == 1) ch = U'\'';
       }
-      put(baseX + off, r, ch, t < 0.45 ? plantDim : plantColor);
+      put(baseX + off, r, ch, t < 0.45 ? plantDim : plantColor, true, layer);
 
       // 叶片：隔一行、左右交替、越靠近梢部越稀 —— 有规律，才不像杂草
       int leafStep = pl.kind == 2 ? 1 : 2;
       if (pl.kind != 0 && k > 0 && k < h - 1 && (k % leafStep) == 1) {
         int side = ((k / 2) % 2) ? 1 : -1;
-        put(baseX + off + side, r, side > 0 ? U',' : U'\'', t < 0.45 ? plantDim : mixHex(plantColor, plantDim, 0.45));
+        put(baseX + off + side, r, side > 0 ? U',' : U'\'', t < 0.45 ? plantDim : mixHex(plantColor, plantDim, 0.45),
+            true, layer);
       }
     }
   }
@@ -293,7 +296,7 @@ static void drawBubbles(int layer) {
     bool front = b.depth >= 0.5;
     if ((int)front != layer) continue;
     char32_t ch = b.r < 1.15 ? U'\u00B0' : (b.r < 1.75 ? U'o' : U'O');
-    put((int)lround(b.x), (int)lround(b.y), ch, front ? P::bubble : 0x356f86);
+    put((int)lround(b.x), (int)lround(b.y), ch, front ? P::bubble : 0x356f86, true, layer);
   }
 }
 
@@ -335,7 +338,7 @@ static void drawCrab() {
   u32 clawCo = pinching ? clawFlash : crabClaw;
 
   auto gl = [&](int gx, int gy, char32_t ch, u32 color) {
-    put(gx, gy, ch, color);
+    put(gx, gy, ch, color, true, 1);
     g_crabGlyphs.push_back({gx, gy, ch, color});
   };
 
@@ -388,11 +391,291 @@ static void composeFish() {
     int c0 = (int)lround(f.x);
     int r0 = (int)lround(f.y);
     int n = fishRender(f, body, dr);
-    for (int i = 0; i < n; ++i) put(c0 + i, r0 + dr[i], body[i], fishCharColor(f, i));
+    // 像素鱼模式下身体不进取字网格，但「睡着」和「冒爱心」仍是字符标注，两种模式共用
+    if (!M.pixelFish) {
+      for (int i = 0; i < n; ++i) put(c0 + i, r0 + dr[i], body[i], fishCharColor(f, i));
+    }
     if (asleep) put(c0 + n + 1, r0 - 1, ((int)(M.t * 0.8) % 2 == 0) ? U'z' : U'Z', 0x2f8e89);
     if (f.emote && f.emoteLife > 0) {
       double k = std::min(1.0, f.emoteLife / 1.2);
       put(c0 + n / 2, r0 - 1, f.emote, mixHex(0x2b4a4a, 0xc9f7f2, k));
+    }
+  }
+}
+
+// ---------------------------------------------------------------- 像素鱼
+// 身体不再是「7 个字形」，而是一条连续的脊椎曲线。运动状态（位置/朝向/摆幅）
+// 全部沿用 Fish 里已有的量，所以切换开关只换画法，不改变行为。
+// s∈[0,1]：0 = 吻端，1 = 尾柄。体高剖面按 u = 1-s 查表（u=0 尾、u=1 头）。
+
+static double profileU(double u) {
+  double k;
+  if (u < 0.12) return 0.15 + 0.17 * (u / 0.12);
+  if (u < 0.62) { k = (u - 0.12) / 0.50; return 0.32 + 0.68 * std::pow(k, 0.70); }
+  if (u < 0.82) { k = (u - 0.62) / 0.20; return 1.0 - 0.12 * k; }
+  // 吻端：用椭圆收口吃掉 18% 体长，头部才是圆的，不会截成方头
+  k = std::min(1.0, (u - 0.82) / 0.18);
+  return 0.88 * std::sqrt(std::max(0.0, 1.0 - k * k)) + 0.05;
+}
+
+static const double kPi = 3.14159265358979323846;
+
+struct FishGeo {
+  double headX = 0, headY = 0;   // 吻端像素坐标
+  double len = 0;                // 体长（像素）
+  double dirSign = 1;            // +1 朝右 / -1 朝左
+  double cosP = 1, sinP = 0;     // 俯仰
+  double wagPx = 0, bowPx = 0;   // 摆尾幅度 / 转向弯曲（像素）
+  double phase = 0;
+  double maxH = 0;               // 最厚处体高
+};
+
+static FishGeo fishGeo(const Fish& f) {
+  FishGeo g;
+  const int lenG = std::max(1, f.len);
+  g.dirSign = f.dir > 0 ? 1.0 : -1.0;
+  g.len = lenG * L.cellW * 0.94;
+  g.maxH = L.cellH * clampd(0.60 + 0.060 * lenG, 0.66, 0.98);
+  // 吻端：包围盒在朝向那一侧的端点
+  g.headX = L.pad + (g.dirSign > 0 ? (f.x + lenG) * L.cellW : f.x * L.cellW);
+  g.headY = L.pad + (f.y + 0.5) * L.cellH;
+
+  // 俯仰：上浮/下潜时身体跟着倾一点；朝左时符号镜像。
+  // 系数压得很小：真实鱼游动时体轴几乎水平，倾太多会变成「竖着漂」。
+  double pitch = clampd(std::atan2(f.vy, std::max(0.45, std::fabs(f.vx))) * 0.30, -0.26, 0.26);
+  if (f.mode == F_SLEEP) pitch *= 0.3;
+  if (g.dirSign < 0) pitch = -pitch;
+  g.cosP = std::cos(pitch);
+  g.sinP = std::sin(pitch);
+
+  g.wagPx = clampd(f.wag * g.maxH * 1.30 * (0.70 + 0.06 * lenG), 0.0, g.maxH * 1.25);
+  if (f.mode == F_SLEEP) g.wagPx *= 0.34;
+  g.bowPx = clampd(f.vy * L.cellH * 0.50, -L.cellH * 0.75, L.cellH * 0.75);
+  g.phase = f.tailPhase;
+  return g;
+}
+
+// 横向位移：行波（从头向尾传播，推进波）+ 转向弯曲项
+// 弯曲项是「灵动」的一半——上浮时身体上弓、下潜时下凹，不再是刚体平移
+static double spineWave(const FishGeo& g, double s) {
+  return g.wagPx * std::pow(s, 1.70) * std::sin(g.phase - s * 6.4) + g.bowPx * std::pow(s, 1.25);
+}
+
+static void spineAt(const FishGeo& g, double s, double& x, double& y, double& h) {
+  x = g.headX - g.dirSign * s * g.len * g.cosP;
+  y = g.headY + s * g.len * g.sinP + spineWave(g, s);
+  h = g.maxH * profileU(1.0 - s);
+}
+
+void fishSpine(const Fish& f, int n, double* sx, double* sy, double* sh) {
+  FishGeo g = fishGeo(f);
+  n = std::max(2, n);
+  for (int i = 0; i < n; ++i) {
+    double x, y, h;
+    spineAt(g, i / (double)(n - 1), x, y, h);
+    if (sx) sx[i] = x;
+    if (sy) sy[i] = y;
+    if (sh) sh[i] = h;
+  }
+}
+
+// 三角形填充（尾鳍/背鳍/胸鳍都用它）
+static void fbTri(FrameBuffer& fb, double ax, double ay, double bx, double by, double cx, double cy,
+                  u32 col, double alpha) {
+  double d = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy);
+  if (std::fabs(d) < 1e-9) return;
+  int x0 = (int)std::floor(std::min({ax, bx, cx})), x1 = (int)std::ceil(std::max({ax, bx, cx}));
+  int y0 = (int)std::floor(std::min({ay, by, cy})), y1 = (int)std::ceil(std::max({ay, by, cy}));
+  for (int y = y0; y <= y1; ++y) {
+    for (int x = x0; x <= x1; ++x) {
+      double px = x + 0.5, py = y + 0.5;
+      double w0 = ((by - cy) * (px - cx) + (cx - bx) * (py - cy)) / d;
+      double w1 = ((cy - ay) * (px - cx) + (ax - cx) * (py - cy)) / d;
+      double w2 = 1.0 - w0 - w1;
+      if (w0 < -0.04 || w1 < -0.04 || w2 < -0.04) continue;
+      fbBlend(fb, x, y, col, alpha);
+    }
+  }
+}
+
+// 取色：字符版按「第 i 格」取色，连续身体没有格子，改成按体轴参数 s 取。
+// 小丑鱼不能沿用逐格配色——那个色表里有一格近黑（原本只是一个字符），
+// 映射到连续身体上会变成一条横贯全身的黑带。这里直接画两条白带。
+static u32 pixelBase(const Fish& f, double s) {
+  u32 c;
+  if (f.paint == PAINT_CLOWN) {
+    c = 0xff5a00;
+    if ((s > 0.16 && s < 0.27) || (s > 0.53 && s < 0.63)) c = 0xffe9a8;
+    if (s < 0.05) c = 0xff9a3f;
+  } else {
+    // 按体轴平滑插值：直接取第 i 格会在连续身体上留下一条条色带（彩虹鱼尤其明显）
+    int n = std::max(1, f.len);
+    double fi = (1.0 - s) * (n - 1);
+    int i0 = (int)std::floor(fi);
+    int i1 = std::min(n - 1, i0 + 1);
+    u32 c0 = fishLookColor(f, std::max(0, std::min(11, i0)));
+    u32 c1 = fishLookColor(f, std::max(0, std::min(11, i1)));
+    c = mixHex(c0, c1, fi - i0);
+  }
+  if (f.scare > 0) return 0xffffff;
+  double grey = HUNGER_GREY[hungerTier(f)];
+  return grey > 0 ? mixHex(c, HUNGER_GREY_TO, grey) : c;
+}
+
+// 6 级色阶 + 4×4 Bayer 抖动：保住点阵颗粒感，和字符缸的调性一致
+static inline double ditherQ(double v, int x, int y) {
+  static const int B[16] = {0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5};
+  const int N = 6;
+  double q = clampd(v, 0.0, 1.0) * (N - 1);
+  int i = (int)q;
+  if (i >= N - 1) return 1.0;
+  if ((q - i) * 16.0 > B[((y & 3) << 2) | (x & 3)]) ++i;
+  return i / (double)(N - 1);
+}
+
+void drawPixelFish(FrameBuffer& fb, const Fish& f) {
+  const FishGeo g = fishGeo(f);
+  const bool burst = f.scare > 0;
+
+  // ---- 鳍先画：被身体压住根部，才像长在身上
+  {
+    // 尾柄方向（向尾的单位向量）
+    double x0, y0, h0, x1, y1, h1;
+    spineAt(g, 0.90, x0, y0, h0);
+    spineAt(g, 0.985, x1, y1, h1);
+    double ux = x1 - x0, uy = y1 - y0;
+    double m = std::hypot(ux, uy);
+    if (m < 1e-6) { ux = g.dirSign; uy = 0; m = 1; }
+    ux /= m; uy /= m;
+    const double baseA = std::atan2(uy, ux);
+    const double swing = 0.42 * std::sin(g.phase - 6.4 + 1.1);
+    const double Lf = g.len * 0.24;
+    u32 finCol = mixHex(pixelBase(f, 0.98), burst ? 0xffffff : 0x08282e, 0.28);
+    const double hw = h1 * 0.5;
+    for (int sg = -1; sg <= 1; sg += 2) {
+      double a = baseA + swing + sg * 0.55;
+      double tipx = x1 + std::cos(a) * Lf, tipy = y1 + std::sin(a) * Lf;
+      // 两片交叉成燕尾：底边跨过尾柄两侧，尖端朝后张开
+      fbTri(fb, x1, y1 - sg * hw * 1.8, x1, y1 + sg * hw * 0.9, tipx, tipy, finCol, 0.92);
+    }
+  }
+  {
+    // 背鳍：中后段贴着背线鼓出的一片
+    u32 finCol = mixHex(pixelBase(f, 0.45), burst ? 0xffffff : 0x061f24, 0.34);
+    const int N = 7;
+    double px[8], py[8], qx[8], qy[8];
+    for (int i = 0; i < N; ++i) {
+      double s = 0.36 + 0.26 * i / (double)(N - 1);
+      double x, y, h;
+      spineAt(g, s, x, y, h);
+      px[i] = x; py[i] = y - h * 0.5;
+      double bump = h * 0.42 * std::sin(kPi * i / (double)(N - 1));
+      qx[i] = x; qy[i] = py[i] - bump;
+    }
+    for (int i = 0; i < N - 1; ++i) {
+      fbTri(fb, px[i], py[i], px[i + 1], py[i + 1], qx[i], qy[i], finCol, 0.90);
+      fbTri(fb, qx[i], qy[i], px[i + 1], py[i + 1], qx[i + 1], qy[i + 1], finCol, 0.90);
+    }
+  }
+  {
+    // 胸鳍：贴着体侧扇动
+    double x, y, h;
+    spineAt(g, 0.30, x, y, h);
+    double flap = 0.30 * std::sin(g.phase * 2.0);
+    u32 finCol = mixHex(pixelBase(f, 0.70), burst ? 0xffffff : 0x04181d, 0.34);
+    fbTri(fb, x - g.dirSign * h * 0.30, y + h * 0.30,
+          x + g.dirSign * h * 0.22, y + h * 0.34,
+          x - g.dirSign * h * (0.10 + flap), y + h * 0.86, finCol, 0.88);
+  }
+
+  // ---- 身体：逐列竖直扫描。鱼近水平，每列求一次中心线与半高即可，没有接缝
+  const int xs = (int)std::floor(std::min(g.headX, g.headX - g.dirSign * g.len) - 2);
+  const int xe = (int)std::ceil(std::max(g.headX, g.headX - g.dirSign * g.len) + 2);
+  for (int x = xs; x <= xe; ++x) {
+    const double dist = (g.headX - (x + 0.5)) * g.dirSign;
+    const double s = dist / (g.len * g.cosP);
+    if (s < 0.0 || s > 1.0) continue;
+    const double cy = g.headY + s * g.len * g.sinP + spineWave(g, s);
+    const double hh = g.maxH * profileU(1.0 - s) * 0.5;
+    if (hh < 0.35) continue;
+    const u32 base = pixelBase(f, s);
+    const u32 deep = burst ? 0xfff0b8 : mixHex(base, 0x03191d, 0.40);
+    const int ya = (int)std::floor(cy - hh), yb = (int)std::ceil(cy + hh);
+    for (int y = ya; y <= yb; ++y) {
+      const double dy = (y + 0.5 - cy) / hh;
+      const double ad = std::fabs(dy);
+      if (ad > 1.0) continue;
+      u32 col;
+      if (ad > 0.82) {
+        // 轮廓固定用深青黑，不掺体色——浅色壁纸下这圈是鱼和背景唯一的分界
+        col = burst ? 0xffffff : 0x04191f;
+      } else {
+        double k = 1.0 - ad * ad * 0.42;                        // 身体大面积保持原色，只有边缘转暗
+        if (dy > 0.10) k += (1.0 - k) * 0.46 * (1.0 - ad);      // 腹侧反光
+        else k *= 0.92;                                          // 背侧略压暗
+        col = mixHex(deep, base, ditherQ(k, x, y));
+      }
+      fbBlend(fb, x, y, col, 1.0);
+    }
+  }
+
+  // ---- 鳃盖：一道深色界缝，把头和躯干分开
+  {
+    double x, y, h;
+    spineAt(g, 0.215, x, y, h);
+    u32 line = mixHex(pixelBase(f, 0.22), 0x021115, 0.55);
+    for (int i = -3; i <= 3; ++i) fbBlend(fb, (int)lround(x), (int)lround(y + h * 0.115 * i), line, 0.85);
+  }
+  // ---- 眼睛：深色瞳 + 一点高光
+  {
+    double x, y, h;
+    spineAt(g, 0.125, x, y, h);
+    int ex = (int)lround(x), ey = (int)lround(y - h * 0.20);
+    u32 iris = f.mode == F_SLEEP ? mixHex(pixelBase(f, 0.1), 0x021115, 0.7) : 0x061c22;
+    for (int j = 0; j < 2; ++j)
+      for (int i = 0; i < 2; ++i) fbBlend(fb, ex - 1 + i, ey - 1 + j, iris, 1.0);
+    if (f.mode != F_SLEEP && !burst) fbBlend(fb, ex, ey, 0xe8ffff, 0.95);
+  }
+  // ---- 吻端：一小段前缘高光，指示朝向
+  {
+    double x, y, h;
+    spineAt(g, 0.045, x, y, h);
+    fbBlend(fb, (int)lround(x), (int)lround(y), 0xd8ffff, 0.55);
+  }
+}
+
+// 辉光：沿脊椎取 7 个点叠径向衰减盘。比逐字形烘焙更省，也不会和身体错位。
+static const Glow* radialMask(int r) {
+  static std::map<int, Glow> cache;
+  auto it = cache.find(r);
+  if (it != cache.end()) return &it->second;
+  Glow gl;
+  gl.r = r; gl.w = r * 2 + 1; gl.h = r * 2 + 1;
+  gl.a.resize((size_t)gl.w * gl.h);
+  for (int y = 0; y < gl.h; ++y) {
+    for (int x = 0; x < gl.w; ++x) {
+      double dx = x - r, dy = y - r;
+      double d = std::sqrt(dx * dx + dy * dy) / r;
+      double v = std::max(0.0, 1.0 - d);
+      gl.a[(size_t)y * gl.w + x] = (uint8_t)lround(v * v * 255);
+    }
+  }
+  return &(cache[r] = gl);
+}
+
+void drawPixelFishGlow(FrameBuffer& fb) {
+  const int R = std::max(5, (int)lround(L.cellW * 1.35));
+  const Glow* gl = radialMask(R);
+  static const double SS[7] = {0.10, 0.25, 0.40, 0.55, 0.70, 0.85, 0.97};
+  for (const Fish& f : M.fish) {
+    FishGeo g = fishGeo(f);
+    double burst = f.scare > 0 ? 1.0 : 0.0;
+    for (double s : SS) {
+      double x, y, h;
+      spineAt(g, s, x, y, h);
+      u32 col = burst > 0 ? 0xfff0b8 : pixelBase(f, s);
+      fbAddMask(fb, (int)lround(x) - R, (int)lround(y) - R, *gl, col,
+                (burst > 0 ? 0.20 : 0.12) * (1.0 - 0.4 * s));
     }
   }
 }
@@ -434,9 +717,9 @@ static void compose() {
   drawPlants(1); // 前景水草压在鱼身上，鱼从草后穿过去——这一层就是「纵深」
   for (const Heart& h : M.hearts) {
     double k = h.age / HEART_LIFE;
-    put((int)lround(h.x), (int)lround(h.y), U'\u2665', mixHex(0xd93a78, 0xffe4ef, std::min(0.85, k)), false);
+    put((int)lround(h.x), (int)lround(h.y), U'\u2665', mixHex(0xd93a78, 0xffe4ef, std::min(0.85, k)), false, 1);
   }
-  for (const Puff& p : M.puffs) put((int)lround(p.x), (int)lround(p.y), U'\u00B7', P::crabSand);
+  for (const Puff& p : M.puffs) put((int)lround(p.x), (int)lround(p.y), U'\u00B7', P::crabSand, true, 1);
   drawCrab();
   drawHud();
 }
@@ -514,6 +797,7 @@ static void drawGlow(FrameBuffer& fb) {
   char32_t body[12];
   int dr[12];
   for (const Fish& f : M.fish) {
+    if (M.pixelFish) break; // 像素鱼走自己的径向辉光，见 drawPixelFishGlow
     int c0 = (int)lround(f.x), r0 = (int)lround(f.y);
     int n = fishRender(f, body, dr); // 与 composeFish 用同一份展开结果，辉光才不会错位
     // 受惊时整条鱼炸白
@@ -538,13 +822,13 @@ static void drawGlow(FrameBuffer& fb) {
 }
 
 // ---------------------------------------------------------------- 网格与边框
-static void drawGridInto(FrameBuffer& fb) {
+static void drawGridInto(FrameBuffer& fb, int lay) {
   Atlas* at = atlasFor(L.cellW, L.cellH);
   // 描边：浅色壁纸下也读得清（只对需要描边的字形，整格下移 1px）
   for (int r = 0; r < ROWS; ++r) {
     for (int c = 0; c < COLS; ++c) {
       const Cell& cell = g_buf[r * COLS + c];
-      if (!cell.ch || !cell.outline) continue;
+      if (!cell.ch || !cell.outline || cell.lay != lay) continue;
       const Glyph* g = at->get(cell.ch);
       if (g) fbGlyph(fb, L.pad + c * L.cellW, L.pad + r * L.cellH + 1, *g, 0x02080b, 0.62);
     }
@@ -552,7 +836,7 @@ static void drawGridInto(FrameBuffer& fb) {
   for (int r = 0; r < ROWS; ++r) {
     for (int c = 0; c < COLS; ++c) {
       const Cell& cell = g_buf[r * COLS + c];
-      if (!cell.ch) continue;
+      if (!cell.ch || cell.lay != lay) continue;
       const Glyph* g = at->get(cell.ch);
       if (g) fbGlyph(fb, L.pad + c * L.cellW, L.pad + r * L.cellH, *g, cell.col, 1.0);
     }
@@ -607,7 +891,13 @@ void paint(FrameBuffer& fb) {
   }
   compose();
   drawGlow(fb);
-  drawGridInto(fb);
+  drawGridInto(fb, 0);   // 背景层字符（水面/浮尘/远草/鱼食/远气泡）
+  if (M.pixelFish) {
+    // 像素鱼夹在两层字符之间：先辉光后身体，再让前景水草压上来
+    drawPixelFishGlow(fb);
+    for (const Fish& f : M.fish) drawPixelFish(fb, f);
+  }
+  drawGridInto(fb, 1);   // 前景层字符（近草/近气泡/爱心/螃蟹/HUD）
   drawFrameInto(fb); // 最后画边框：鱼游出缸时从框线后面消失
   drawOverlay(fb);   // 菜单/手册/状态面板画在最上层
 

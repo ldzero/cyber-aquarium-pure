@@ -1025,6 +1025,7 @@ void stateSave() {
   fprintf(f, "dark=%d\n", M.dark ? 1 : 0);
   fprintf(f, "top=%d\n", M.alwaysOnTop ? 1 : 0);
   fprintf(f, "scanline=%d\n", M.scanline ? 1 : 0);
+  fprintf(f, "pixel=%d\n", M.pixelFish ? 1 : 0);
   fprintf(f, "pos=%d,%d\n", winX, winY);
   fprintf(f, "sand=%d\n", M.sandSeed);
   fprintf(f, "fishCount=%d\n", (int)M.fish.size());
@@ -1057,6 +1058,7 @@ bool stateLoad() {
     else if (!strncmp(line, "dark=", 5)) M.dark = atoi(line + 5) != 0;
     else if (!strncmp(line, "top=", 4)) M.alwaysOnTop = atoi(line + 4) != 0;
     else if (!strncmp(line, "scanline=", 9)) M.scanline = atoi(line + 9) != 0;
+    else if (!strncmp(line, "pixel=", 6)) M.pixelFish = atoi(line + 6) != 0;
     else if (!strncmp(line, "pos=", 4)) sscanf(line + 4, "%d,%d", &winX, &winY);
     else if (!strncmp(line, "sand=", 5)) M.sandSeed = atoi(line + 5);
     else if (!strncmp(line, "fishCount=", 10)) { /* 只作参考，实际按 fish= 行重建 */ }

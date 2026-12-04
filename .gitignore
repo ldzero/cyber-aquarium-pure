@@ -23,3 +23,6 @@ tools/uninstaller.cs
 native/build/
 *.exe
 *.bmp
+
+# 预览图产物（脚本可复现，不进仓库）
+bench/out/

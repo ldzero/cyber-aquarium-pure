@@ -167,6 +167,8 @@ struct Model {
   bool dark = false;
   bool alwaysOnTop = true;
   bool scanline = false;
+  // 鱼的表示方式：true = 像素扫掠（连续脊椎，可蜿蜒）；false = 字形拼接（原版）
+  bool pixelFish = true;
   // 生物
   std::vector<Fish> fish;
   Crab crab;
@@ -238,6 +240,11 @@ bool teasingCrab();
 // 渲染用：把一条鱼展开成「每列字形 + 每列纵向偏移（行）」，绘制与辉光共用同一份结果
 int fishRender(const Fish& f, char32_t* out, int* dr);
 
+// ---------------------------------------------------------------- 像素鱼（连续脊椎 + 扫掠填充）
+// 与字符渲染共用同一份运动状态，只换身体的表示方式，切换开关不改变行为。
+// 脊椎参数 s∈[0,1]：0 = 头，1 = 尾。
+void fishSpine(const Fish& f, int n, double* sx, double* sy, double* sh);
+
 // 水草在归一化高度 t∈(0,1] 处的横向偏移（格）。绘制与诊断共用，避免两份实现漂移。
 double plantBend(const Plant& pl, double t);
 
@@ -295,12 +302,14 @@ int textWidth(const std::u32string& s, Atlas& at);
 
 // 渲染
 void paint(FrameBuffer& fb);
+void drawPixelFish(FrameBuffer& fb, const Fish& f);
+void drawPixelFishGlow(FrameBuffer& fb);
 bool saveBmp(const FrameBuffer& fb, const wchar_t* path, u32 bg);
 
 // ---------------------------------------------------------------- 菜单与覆盖层
 enum MenuId {
   MI_STATUS = 0, MI_FEED, MI_ADD, MI_REMOVE, MI_FRESH, MI_PLANTS,
-  MI_SIZE, MI_THEME, MI_SCANLINE, MI_TOP, MI_HELP, MI_QUIT, MI_COUNT
+  MI_SIZE, MI_THEME, MI_SCANLINE, MI_PIXELFISH, MI_TOP, MI_HELP, MI_QUIT, MI_COUNT
 };
 struct MenuState {
   bool open = false;

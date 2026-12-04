@@ -372,25 +372,30 @@ static int runBench(int fishCount) {
   simInit(true);
   while ((int)M.fish.size() < fishCount) addFish(-1, rnd(40, 90));
   relayout();
-  for (int i = 0; i < 30; ++i) { simStep(FRAME_MS / 1000.0); paint(g_fb); } // 预热
   const int N = 400;
-  double stepSum = 0, paintSum = 0;
-  for (int i = 0; i < N; ++i) {
-    double a = qnow();
-    simStep(FRAME_MS / 1000.0);
-    double b = qnow();
-    paint(g_fb);
-    double c = qnow();
-    stepSum += (b - a) * 1000.0 / g_qpf;
-    paintSum += (c - b) * 1000.0 / g_qpf;
-    if (i % 90 == 0) { feedAt(rnd(8, COLS - 8), WATER_TOP + 1); stirWater(0.8); }
+  double outPaint[2] = {0, 0};
+  for (int mode = 0; mode < 2; ++mode) {
+    M.pixelFish = (mode == 1);
+    for (int i = 0; i < 30; ++i) { simStep(FRAME_MS / 1000.0); paint(g_fb); } // 预热
+    double stepSum = 0, paintSum = 0;
+    for (int i = 0; i < N; ++i) {
+      double a = qnow();
+      simStep(FRAME_MS / 1000.0);
+      double b = qnow();
+      paint(g_fb);
+      double c = qnow();
+      stepSum += (b - a) * 1000.0 / g_qpf;
+      paintSum += (c - b) * 1000.0 / g_qpf;
+      if (i % 90 == 0) { feedAt(rnd(8, COLS - 8), WATER_TOP + 1); stirWater(0.8); }
+    }
+    outPaint[mode] = paintSum / N;
+    printf("%s  绘制 %.3f ms/帧  模拟 %.3f ms/帧\n", mode ? "像素鱼" : "字符鱼", paintSum / N, stepSum / N);
   }
-  double stepMs = stepSum / N, paintMs = paintSum / N;
+  double stepMs = 0;
   printf("网格 %dx%d  画布 %dx%d  %d 帧\n", COLS, ROWS, L.width, L.height, N);
-  printf("模拟  %.3f ms/帧\n", stepMs);
-  printf("绘制  %.3f ms/帧（含字库 blit 与合成）\n", paintMs);
-  printf("合计  %.3f ms/帧 → 15fps 预算 66.7ms 的 %.1f%%\n", stepMs + paintMs,
-         100.0 * (stepMs + paintMs) / FRAME_MS);
+  printf("像素鱼相对字符鱼：%+.1f%%\n", 100.0 * (outPaint[1] - outPaint[0]) / std::max(0.001, outPaint[0]));
+  printf("15fps 预算 66.7ms 下最重的一档占 %.1f%%\n", 100.0 * std::max(outPaint[0], outPaint[1]) / FRAME_MS);
+  (void)stepMs;
   return 0;
 }
 
@@ -612,6 +617,38 @@ static int runShots(const wchar_t* dir) {
 }
 
 // ---------------------------------------------------------------- 入口
+// 像素鱼的「相位条」：同一条鱼排 8 个摆尾相位，用来肉眼确认波形在身体上传播。
+static int runPixelSheet(const wchar_t* path) {
+  simInit(true);
+  relayout();
+  M.dark = true;
+  M.pixelFish = true;
+  for (int i = 0; i < 200; ++i) simStep(FRAME_MS / 1000.0);
+  M.fish.clear();
+  M.cursor.inside = false;
+  paint(g_fb); // 先铺背景（水草/气泡/沙床），鱼随后单独画
+  for (int i = 0; i < 8; ++i) {
+    Fish f;
+    f.id = i + 1;
+    f.temper = T_CLOWN;
+    f.paint = i < 4 ? PAINT_CLOWN : PAINT_RAINBOW;
+    f.len = 7;
+    for (int k = 0; k < 7; ++k) f.idCol[k] = 0x6ef9ff;
+    f.x = 8;
+    f.y = 3.0 + i * 1.95;
+    f.dir = 1;
+    f.mode = F_CRUISE;
+    f.tailPhase = i * (6.2831853 / 8.0);
+    f.wag = 0.58;
+    f.vx = 1.0;
+    f.vy = (i - 3.5) * 0.12; // 轻微上浮/下潜，顺便看俯仰
+    drawPixelFish(g_fb, f);
+  }
+  bool ok = saveBmp(g_fb, path, 0x061417);
+  printf(ok ? "相位条已写入 %ls\n" : "写入失败 %ls\n", path);
+  return ok ? 0 : 1;
+}
+
 int main() {
   LARGE_INTEGER freq;
   QueryPerformanceFrequency(&freq);
@@ -655,6 +692,12 @@ int main() {
     if (!wcscmp(argv[1], L"--shot")) {
       console = true;
       int rc = runShots(argc > 2 ? argv[2] : L".");
+      LocalFree(argv);
+      return rc;
+    }
+    if (!wcscmp(argv[1], L"--pixeltest")) {
+      console = true;
+      int rc = runPixelSheet(argc > 2 ? argv[2] : L"pixeltest.bmp");
       LocalFree(argv);
       return rc;
     }
