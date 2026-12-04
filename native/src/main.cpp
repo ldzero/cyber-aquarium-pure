@@ -194,10 +194,14 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       int gc, gr;
       toGrid(GET_X_LPARAM(lp), GET_Y_LPARAM(lp), gc, gr);
       // 右键鱼：浮出 SAT 标签 4 秒；右键空白：开菜单
-      if (Fish* f = fishAt(gc, gr)) {
-        M.taggedFish = f->id;
-        M.tagUntil = M.t + 4.0;
-        return 0;
+      // 纯净画面里画布是全透明的，鼠标只能落在鱼/气泡上（分层窗口按 alpha 命中），
+      // 「右键空白」几乎不可能发生 —— 所以这一档直接开菜单，否则设置永远打不开。
+      if (!M.minimal) {
+        if (Fish* f = fishAt(gc, gr)) {
+          M.taggedFish = f->id;
+          M.tagUntil = M.t + 4.0;
+          return 0;
+        }
       }
       MENU.open = true;
       MENU.hover = -1;
@@ -343,16 +347,18 @@ static int runClickTest() {
 
   struct Toggle { int id; bool* field; const char* name; };
   bool d0 = M.dark, s0 = M.scanline, p0 = M.pixelFish, g0 = M.glyphMotion, t0 = M.alwaysOnTop;
+  bool n0 = M.minimal;
   Toggle toggles[] = {
     {MI_THEME,       &M.dark,       "主题设置"},
     {MI_SCANLINE,    &M.scanline,   "扫描线"},
+    {MI_MINIMAL,     &M.minimal,    "纯净画面"},
     {MI_PIXELFISH,   &M.pixelFish,  "像素鱼"},
     {MI_GLYPHMOTION, &M.glyphMotion,"符号鱼动态"},
     {MI_TOP,         &M.alwaysOnTop,"总在最前"},
   };
   for (const Toggle& tg : toggles) {
     // 每轮都从同一个基线出发（互斥开关会顺手改别的字段）
-    M.dark = d0; M.scanline = s0; M.pixelFish = p0; M.glyphMotion = g0; M.alwaysOnTop = t0;
+    M.dark = d0; M.scanline = s0; M.pixelFish = p0; M.glyphMotion = g0; M.alwaysOnTop = t0; M.minimal = n0;
     double cx = 0, cy = 0;
     bool found = menuRowCenter(tg.id, &cx, &cy);
     bool before = *tg.field;
@@ -372,7 +378,7 @@ static int runClickTest() {
     }
     paint(g_fb);
   }
-  M.dark = d0; M.scanline = s0; M.pixelFish = p0; M.glyphMotion = g0; M.alwaysOnTop = t0;
+  M.dark = d0; M.scanline = s0; M.pixelFish = p0; M.glyphMotion = g0; M.alwaysOnTop = t0; M.minimal = n0;
 
   // 尺寸：点「大」的圆点，应改档位并请求重排
   {
@@ -434,7 +440,7 @@ static int runClickTest() {
     MENU.open = false;
   }
 
-  M.dark = d0; M.scanline = s0; M.pixelFish = p0; M.glyphMotion = g0; M.alwaysOnTop = t0;
+  M.dark = d0; M.scanline = s0; M.pixelFish = p0; M.glyphMotion = g0; M.alwaysOnTop = t0; M.minimal = n0;
   DestroyWindow(g_hwnd);
   g_hwnd = nullptr;
   printf("\n点击链路: %d 通过, %d 失败\n", pass, fail);
@@ -508,10 +514,25 @@ static int runSelfTest(bool glyphMode) {
   check(bounds, "鱼坐标未逃逸");
   check(sane, "饥饿值在 0~100");
 
-  // 渲染一次，确保不崩
+  // 渲染：完整缸与纯净画面各画一帧。纯净画面必须「有鱼」且「明显更空」——
+  // 后者是回归断言：水草/沙床/HUD 只要漏画一层，覆盖率就会跳上去。
   relayout();
+  auto litPixels = [&]() {
+    int n = 0;
+    for (size_t i = 0; i < (size_t)g_fb.w * g_fb.h; ++i)
+      if ((g_fb.px[i] >> 24) & 0xFF) ++n;
+    return n;
+  };
+  M.minimal = false;
   paint(g_fb);
-  check(g_fb.px != nullptr, "帧缓冲可绘制");
+  int litFull = litPixels();
+  M.minimal = true;
+  paint(g_fb);
+  int litPure = litPixels();
+  check(g_fb.px != nullptr && litFull > 0, "完整场景可绘制");
+  check(litPure > 0, "纯净画面画得出鱼");
+  check(litPure * 2 < litFull, "纯净画面比完整场景空");
+  M.minimal = false;   // 复原，后面的用例仍按完整场景跑
 
   printf("\n自检结果: %d 通过, %d 失败\n", pass, fail);
   return fail ? 1 : 0;
@@ -522,10 +543,12 @@ static int runBench(int fishCount) {
   while ((int)M.fish.size() < fishCount) addFish(-1, rnd(40, 90));
   relayout();
   const int N = 400;
-  double outPaint[3] = {0, 0, 0};
-  const char* names[3] = {"网格字符", "像素鱼", "符号动态"};
-  for (int mode = 0; mode < 3; ++mode) {
-    renderModeSet(mode);   // 0 网格 / 1 像素 / 2 符号
+  double outPaint[4] = {0, 0, 0, 0};
+  const char* names[4] = {"网格字符", "像素鱼", "符号动态", "纯净画面(符号)"};
+  for (int mode = 0; mode < 4; ++mode) {
+    // 前三档是完整场景，第四档是纯净画面（同一套符号鱼，只是不画布景）
+    M.minimal = mode == 3;
+    renderModeSet(mode == 3 ? 2 : mode);   // 0 网格 / 1 像素 / 2 符号
     for (int i = 0; i < 30; ++i) { simStep(FRAME_MS / 1000.0); paint(g_fb); } // 预热
     double stepSum = 0, paintSum = 0;
     for (int i = 0; i < N; ++i) {
@@ -543,9 +566,9 @@ static int runBench(int fishCount) {
   }
   double stepMs = 0;
   printf("网格 %dx%d  画布 %dx%d  %d 帧\n", COLS, ROWS, L.width, L.height, N);
-  for (int m = 1; m < 3; ++m)
+  for (int m = 1; m < 4; ++m)
     printf("%s相对网格字符：%+.1f%%\n", names[m], 100.0 * (outPaint[m] - outPaint[0]) / std::max(0.001, outPaint[0]));
-  printf("15fps 预算 66.7ms 下最重的一档占 %.1f%%\n", 100.0 * std::max({outPaint[0], outPaint[1], outPaint[2]}) / FRAME_MS);
+  printf("15fps 预算 66.7ms 下最重的一档占 %.1f%%\n", 100.0 * std::max({outPaint[0], outPaint[1], outPaint[2], outPaint[3]}) / FRAME_MS);
   (void)stepMs;
   return 0;
 }
@@ -711,6 +734,7 @@ static int runMotion() {
 
 static int runShots(const wchar_t* dir, bool glyph = false) {
   simInit(true);
+  M.minimal = false;   // 这批截图是对照完整缸用的
   if (glyph) renderModeSet(2);
   relayout();
   for (int i = 0; i < 260; ++i) simStep(FRAME_MS / 1000.0);
@@ -779,6 +803,7 @@ static int runShots(const wchar_t* dir, bool glyph = false) {
 // 像素鱼的「相位条」：同一条鱼排 8 个摆尾相位，用来肉眼确认波形在身体上传播。
 static int runPixelSheet(const wchar_t* path) {
   simInit(true);
+  M.minimal = false;
   relayout();
   M.dark = true;
   renderModeSet(1);
@@ -812,6 +837,7 @@ static int runPixelSheet(const wchar_t* path) {
 // 单帧截图经常正好截到 sin≈0，看起来像「根本没动」——这条专门排除这种误判。
 static int runGlyphSheet(const wchar_t* path) {
   simInit(true);
+  M.minimal = false;
   relayout();
   M.dark = true;
   renderModeSet(2);
@@ -844,6 +870,7 @@ static int runGlyphSheet(const wchar_t* path) {
 // 符号鱼的品种/朝向对照：三种体长 × 左右两个朝向，外加一张张口/转身压缩的姿态
 static int runGlyphSheet2(const wchar_t* path) {
   simInit(true);
+  M.minimal = false;
   relayout();
   M.dark = true;
   renderModeSet(2);
@@ -885,6 +912,7 @@ static int runGlyphSheet2(const wchar_t* path) {
 static int runGlyphShot(const wchar_t* path, double seconds, bool oldStyle, bool turn, bool eat) {
   simSeed(20261204);
   simInit(true);
+  M.minimal = false;
   relayout();
   M.dark = true;
   renderModeSet(oldStyle ? 0 : 2);
@@ -917,6 +945,50 @@ static int runGlyphShot(const wchar_t* path, double seconds, bool oldStyle, bool
   paint(g_fb);
   bool ok = saveBmp(g_fb, path, 0x061417);
   printf(ok ? "符号鱼定格已写入 %ls（t=%.2fs）\n" : "写入失败 %ls\n", path, seconds);
+  return ok ? 0 : 1;
+}
+
+// 纯净画面定格：只留鱼。深底 / 浅底各存一张 —— 浅色壁纸是描边能不能站住的唯一考验。
+static int runPureShot(const wchar_t* path, double seconds) {
+  simSeed(20261204);
+  simInit(true);
+  relayout();
+  M.minimal = true;
+  renderModeSet(2);
+  M.fish.clear();
+  M.pellets.clear();
+  addFish(T_CLOWN, 62);
+  addFish(T_STILL, 55);
+  addFish(T_SHY, 48);
+  if ((int)M.fish.size() >= 3) {
+    M.fish[0].x = 6;  M.fish[0].y = 6;  M.fish[0].dir = 1;
+    M.fish[1].x = 22; M.fish[1].y = 10; M.fish[1].dir = -1;
+    M.fish[2].x = 38; M.fish[2].y = 14; M.fish[2].dir = 1;
+    for (Fish& f : M.fish) {
+      f.gFace = f.dir;
+      f.gTurnT = 0;
+      f.gPuffT = 0.6 + f.id * 0.5;
+    }
+  }
+  double t = 0;
+  while (t < seconds) {
+    double dt = std::min(1.0 / 15.0, seconds - t);
+    simStep(dt);
+    t += dt;
+  }
+  paint(g_fb);
+  bool ok = saveBmp(g_fb, path, 0x0a1416);
+  std::wstring light(path);
+  light += L"-light.bmp";
+  ok = saveBmp(g_fb, light.c_str(), 0xf2f5f6) && ok;
+  // 深色主题：纯净画面下才铺那块暗色玻璃板，单独存一张确认「主题」没变成空开关
+  M.dark = true;
+  paint(g_fb);
+  std::wstring dark(path);
+  dark += L"-dark.bmp";
+  ok = saveBmp(g_fb, dark.c_str(), 0x14181a) && ok;
+  M.dark = false;
+  printf(ok ? "纯净画面已写入 %ls（t=%.2fs，另附 -light / -dark 版）\n" : "写入失败 %ls\n", path, seconds);
   return ok ? 0 : 1;
 }
 
@@ -1017,6 +1089,13 @@ int main() {
       glyphFishDump(f);
       LocalFree(argv);
       return 0;
+    }
+    if (!wcscmp(argv[1], L"--pureshot")) {
+      console = true;
+      int rc = runPureShot(argc > 2 ? argv[2] : L"pureshot.bmp",
+                           argc > 3 ? _wtof(argv[3]) : 2.0);
+      LocalFree(argv);
+      return rc;
     }
     if (!wcscmp(argv[1], L"--glyphshot")) {
       console = true;

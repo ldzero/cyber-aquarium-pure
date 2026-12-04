@@ -178,6 +178,9 @@ struct Pellet {
 struct Bubble {
   double x = 0, y = 0, vy = 0, wob = 0;
   double r = 1, depth = 0.5, age = 0;
+  // 来源：鱼吐的（含游动尾迹）还是气石冒的。纯净画面只留前者 ——
+  // 没有水草和沙床时，凭空从底部冒上来的气泡会读成「画面漏了」。
+  bool fromFish = false;
 };
 struct Dust { double x = 0, y = 0, vy = 0, a = 0; };
 struct Heart { double x = 0, y = 0, age = 0; };
@@ -190,11 +193,14 @@ struct Model {
   bool alwaysOnTop = true;
   bool scanline = false;
   // 鱼的表示方式：true = 像素扫掠（连续脊椎，可蜿蜒）；false = 字形拼接（原版）
-  bool pixelFish = true;
+  bool pixelFish = false;
   // 字形拼接时是否启用「逐字位移/旋转/等比缩放」的动态（移植自 fishlab）。
   // 关掉就退回原来整串钉在字符网格上的画法，方便 A/B 对比。
   // 注意：和 pixelFish 是**互斥**的，都通过 renderModeSet() 改，别单独赋值。
-  bool glyphMotion = false;
+  bool glyphMotion = true;
+  // 纯净画面：画布上只画鱼（和鱼自己吐的泡），不画水面/水草/沙床/螃蟹/HUD/边框。
+  // 这是「只保留鱼」的展示模式，也是现在默认的画面。
+  bool minimal = true;
   // 生物
   std::vector<Fish> fish;
   Crab crab;
@@ -351,7 +357,7 @@ void fbMaskXform(FrameBuffer& fb, const uint8_t* a, int w, int h, double mcx, do
 // ---------------------------------------------------------------- 菜单与覆盖层
 enum MenuId {
   MI_STATUS = 0, MI_FEED, MI_ADD, MI_REMOVE, MI_FRESH, MI_PLANTS,
-  MI_SIZE, MI_THEME, MI_SCANLINE, MI_PIXELFISH, MI_GLYPHMOTION, MI_TOP, MI_HELP, MI_QUIT, MI_COUNT
+  MI_SIZE, MI_THEME, MI_SCANLINE, MI_MINIMAL, MI_PIXELFISH, MI_GLYPHMOTION, MI_TOP, MI_HELP, MI_QUIT, MI_COUNT
 };
 struct MenuState {
   bool open = false;

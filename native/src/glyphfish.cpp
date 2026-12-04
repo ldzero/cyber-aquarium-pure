@@ -226,9 +226,11 @@ void paintOne(FrameBuffer& fb, const Fish& f, const Pose& p, const Geo& g, doubl
   }
   // 描边：浅色壁纸下没有它就糊成一片。和网格渲染一致——暗色掩码先压 1px。
   // 旋转/缩放过的字形不能靠 put() 的整格偏移，所以这里单独画一遍。
+  // 纯净画面没有水草和深色缸底垫背，鱼直接贴在壁纸上，描边要更实一点才立得住。
+  const double edge = M.minimal ? 0.80 : 0.62;
   fbMaskXform(fb, gl->a.data(), gl->w, gl->h,
               gl->ix + gl->iw * 0.5, gl->iy + gl->ih * 0.5,
-              p.x, p.y + 1.0, p.rot, p.s, 0x02080b, 0.62 * alpha * ia, false);
+              p.x, p.y + 1.0, p.rot, p.s, 0x02080b, edge * alpha * ia, false);
   fbMaskXform(fb, gl->a.data(), gl->w, gl->h,
               gl->ix + gl->iw * 0.5, gl->iy + gl->ih * 0.5,
               p.x, p.y, p.rot, p.s, col, alpha * ia, false);

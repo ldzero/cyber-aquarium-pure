@@ -178,20 +178,22 @@ void spawnPellet(double x, double y) {
 }
 
 // 生成一颗气泡。depth 0=远 1=近，-1 表示随机；受全局预算与总量上限约束
-static void spawnBubbleAt(double x, double y, double depth) {
+// fromFish 只影响纯净画面的可见性（气石泡没有来源，在空画布上会显得漏气）
+static void spawnBubbleAt(double x, double y, double depth, bool fromFish = false) {
   if ((int)M.bubbles.size() >= BUBBLE_CAP) return;
   if (M.bubbleBudget < 1.0) return;
   M.bubbleBudget -= 1.0;
   Bubble b;
   b.x = x;
   b.y = y;
+  b.fromFish = fromFish;
   b.depth = depth < 0 ? rnd(0, 1) : clampd(depth, 0, 1);
   b.r = 0.65 + b.depth * 1.25 + rnd(0, 0.2);
   b.vy = -(1.5 + b.depth * 1.35 + rnd(0, 0.5)); // 近处的气泡更大更快
   b.wob = rnd(0, 6.28);
   M.bubbles.push_back(b);
 }
-void spawnBubble(double x, double y) { spawnBubbleAt(x, y, -1); }
+void spawnBubble(double x, double y) { spawnBubbleAt(x, y, -1, true); }
 
 // 气石：固定在沙面的冒泡点，给气泡一个来源和节奏，而不是到处随机冒
 void seedVents() {
@@ -1035,6 +1037,7 @@ void stateSave() {
   fprintf(f, "scanline=%d\n", M.scanline ? 1 : 0);
   fprintf(f, "pixel=%d\n", M.pixelFish ? 1 : 0);
   fprintf(f, "gmotion=%d\n", M.glyphMotion ? 1 : 0);
+  fprintf(f, "minimal=%d\n", M.minimal ? 1 : 0);
   fprintf(f, "pos=%d,%d\n", winX, winY);
   fprintf(f, "sand=%d\n", M.sandSeed);
   fprintf(f, "fishCount=%d\n", (int)M.fish.size());
@@ -1069,6 +1072,7 @@ bool stateLoad() {
   if (!f) return false;
   char line[512];
   bool any = false;
+  bool hasMinimal = false;
   while (fgets(line, sizeof(line), f)) {
     if (!strncmp(line, "size=", 5)) { M.sizeIdx = atoi(line + 5); any = true; }
     else if (!strncmp(line, "dark=", 5)) M.dark = atoi(line + 5) != 0;
@@ -1076,6 +1080,7 @@ bool stateLoad() {
     else if (!strncmp(line, "scanline=", 9)) M.scanline = atoi(line + 9) != 0;
     else if (!strncmp(line, "pixel=", 6)) M.pixelFish = atoi(line + 6) != 0;
     else if (!strncmp(line, "gmotion=", 8)) M.glyphMotion = atoi(line + 8) != 0;
+    else if (!strncmp(line, "minimal=", 8)) { M.minimal = atoi(line + 8) != 0; hasMinimal = true; }
     else if (!strncmp(line, "pos=", 4)) sscanf(line + 4, "%d,%d", &winX, &winY);
     else if (!strncmp(line, "sand=", 5)) M.sandSeed = atoi(line + 5);
     else if (!strncmp(line, "fishCount=", 10)) { /* 只作参考，实际按 fish= 行重建 */ }
@@ -1128,8 +1133,15 @@ bool stateLoad() {
     }
   }
   fclose(f);
-  // 老存档可能两个开关注都是 1（那时像素鱼会静默压掉符号动态），统一归到像素鱼
-  if (M.pixelFish && M.glyphMotion) renderModeSet(1);
+  // 老存档没有 minimal 这一行：那时默认画法是「像素鱼 + 完整缸」。
+  // 直接沿用会把用户永远留在旧画面上，所以这里做一次性迁移 ——
+  // 老存档升级成「纯净画面 + 符号鱼」；用户之后自己关掉，就会写成 minimal=0。
+  if (!hasMinimal) {
+    M.minimal = true;
+    renderModeSet(2);
+  }
+  // 老存档可能两个开关注都是 1（那时像素鱼会静默压掉符号动态），统一归到符号鱼
+  if (M.pixelFish && M.glyphMotion) renderModeSet(2);
   if (M.fish.empty()) return false;
   if (M.plants.empty()) seedPlants();
   return any;

@@ -20,10 +20,11 @@ echo [3/3] 完成
 for %%F in (build\cyber-aquarium.exe) do echo     主程序 %%~zF 字节
 echo.
 echo 直接双击 build\cyber-aquarium.exe，或命令行参数：
-echo   --selftest            跑 13 项交互回归
+echo   --selftest            跑 15 项交互回归
 echo   --statetest           存档写入/读取往返
-echo   --bench [鱼数]         纯合成基准（不含窗口提交）
+echo   --bench [鱼数]         纯合成基准（含纯净画面档）
 echo   --profile [秒]         真机窗口下分项计时（paint / present）
+echo   --pureshot ^<bmp^> ^<秒^>  纯净画面定格（另出 -light / -dark）
 echo   --shot ^<目录^>          导出各状态截图
 exit /b 0
 

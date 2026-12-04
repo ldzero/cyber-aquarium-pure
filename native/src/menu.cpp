@@ -42,6 +42,7 @@ static const Item ITEMS[] = {
   {R_SEP, 0, nullptr},
   {R_ACTION, MI_THEME,    L"主题设置"},
   {R_ACTION, MI_SCANLINE, L"扫描线"},
+  {R_ACTION, MI_MINIMAL,  L"纯净画面"},
   {R_ACTION, MI_PIXELFISH,L"像素鱼"},
   {R_ACTION, MI_GLYPHMOTION,L"符号鱼动态"},
   {R_ACTION, MI_TOP,      L"总在最前"},
@@ -61,6 +62,7 @@ static const wchar_t* valueOf(int id) {
   switch (id) {
     case MI_THEME: return M.dark ? L"深色" : L"透明";
     case MI_SCANLINE: return M.scanline ? L"开" : L"关";
+    case MI_MINIMAL: return M.minimal ? L"开" : L"关";
     case MI_PIXELFISH: return renderModeGet() == 1 ? L"开" : L"关";
     case MI_GLYPHMOTION: return renderModeGet() == 2 ? L"开" : L"关";
     case MI_TOP: return M.alwaysOnTop ? L"开" : L"关";
@@ -207,6 +209,7 @@ void menuInvoke(int id) {
     case MI_PLANTS: seedPlants(); seedDust(); break;
     case MI_THEME: M.dark = !M.dark; break;
     case MI_SCANLINE: M.scanline = !M.scanline; break;
+    case MI_MINIMAL: M.minimal = !M.minimal; break;
     // 三种画法互斥：网格字符 / 像素鱼 / 符号动态。打开一个，另一个自动关。
     // （两个都开时 paint() 里像素鱼优先，符号动态那一项就成了「点了没反应」）
     case MI_PIXELFISH: renderModeSet(renderModeGet() == 1 ? 0 : 1); break;
