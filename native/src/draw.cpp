@@ -240,26 +240,60 @@ static void drawSurface() {
 }
 
 static void drawDust() {
-  for (const Dust& d : M.dust) put((int)lround(d.x), (int)lround(d.y), U'\u00B7', P::dust);
+  // 每粒浮尘的透明度不同（d.a），但字符格没有 alpha，用「向水色混合」近似，
+  // 否则 26 粒实色点会变成一片噪点
+  u32 water = M.dark ? 0x08262d : 0x0a2c32;
+  for (const Dust& d : M.dust)
+    put((int)lround(d.x), (int)lround(d.y), U'\u00B7', mixHex(water, P::dust, 0.30 + d.a * 0.62));
 }
 
-// 水草：摆动集中在梢部，逐行相位差很小，才像被水推着弯
-static void drawPlants() {
+// 水草：整根是一条连续曲线——每行的横向偏移由同一个平滑函数算出来，
+// 相邻两行的偏移最多差 1 格，所以茎不会左右乱跳，字形也只由「坡度」决定：
+// 上行为右 → '/'，左 → '\'，直 → '|'。原来那版把若干独立的 wave 取整后
+// 逐行比较，才会出现 ( 和 ) 在同一根草的中间交错。
+static void drawPlants(int layer) {
   for (const Plant& pl : M.plants) {
+    if (pl.layer != layer) continue;
     const Tone& tn = PLANT_TONES[(pl.tone >= 0 && pl.tone < 4) ? pl.tone : 0];
-    u32 plantColor = tn.color;
-    u32 plantDim = mixHex(tn.dim, plantColor, 0.3);
-    int h = (int)lround(pl.h);
+    u32 plantColor = layer ? tn.color : mixHex(tn.dim, tn.color, 0.55);
+    u32 plantDim = mixHex(tn.dim, plantColor, layer ? 0.30 : 0.12);
+    int h = std::max(2, (int)lround(pl.h));
+    int baseX = (int)lround(pl.x);
+    int prev = 0;
     for (int k = 0; k < h; ++k) {
       double t = (k + 1) / (double)h;
-      double wave = std::sin(M.t * pl.rate + pl.phase - k * 0.3) * pl.amp * t;
-      int off = (int)lround(wave + pl.push * std::pow(t, 1.15));
+      int off = (int)lround(plantBend(pl, t));
+      int d = off - prev;
+      prev = off;
       int r = SEABED_ROW - 1 - k;
-      int idx = off > 0 ? 2 : (off < 0 ? 1 : 0);
-      char32_t ch = k == 0 ? U'|' : (idx == 0 ? U'|' : (idx == 2 ? U')' : U'('));
-      if (pl.buds && k == h - 1) ch = U'\u00B0';
-      put((int)lround(pl.x) + off, r, ch, t < 0.45 ? plantDim : plantColor);
+
+      // 字形只由坡度决定：同向连续弯曲就得到一串同向的括号，看起来是一段弧，
+      // 而不是原来那样在直茎中间随机插 ( 和 )
+      char32_t ch = U'|';
+      if (k > 0) ch = d > 0 ? U')' : (d < 0 ? U'(' : U'|');
+      if (k == h - 1) {
+        if (pl.buds) ch = pl.kind == 2 ? U'\u00B0' : U'*';
+        else if (pl.kind == 1) ch = U'\'';
+      }
+      put(baseX + off, r, ch, t < 0.45 ? plantDim : plantColor);
+
+      // 叶片：隔一行、左右交替、越靠近梢部越稀 —— 有规律，才不像杂草
+      int leafStep = pl.kind == 2 ? 1 : 2;
+      if (pl.kind != 0 && k > 0 && k < h - 1 && (k % leafStep) == 1) {
+        int side = ((k / 2) % 2) ? 1 : -1;
+        put(baseX + off + side, r, side > 0 ? U',' : U'\'', t < 0.45 ? plantDim : mixHex(plantColor, plantDim, 0.45));
+      }
     }
+  }
+}
+
+// 气泡按 depth 分两层：远景小而暗、上升慢，近景大而亮、摆得明显
+static void drawBubbles(int layer) {
+  for (const Bubble& b : M.bubbles) {
+    bool front = b.depth >= 0.5;
+    if ((int)front != layer) continue;
+    char32_t ch = b.r < 1.15 ? U'\u00B0' : (b.r < 1.75 ? U'o' : U'O');
+    put((int)lround(b.x), (int)lround(b.y), ch, front ? P::bubble : 0x356f86);
   }
 }
 
@@ -344,31 +378,21 @@ static u32 fishCharColor(const Fish& f, int i) {
   return grey > 0 ? mixHex(c, HUNGER_GREY_TO, grey) : c;
 }
 
-// 朝向翻转：字符表镜像 + 整串倒序
-static void mirrorBody(const Fish& f, char32_t* out) {
-  for (int i = 0; i < f.len; ++i) {
-    char32_t ch = f.body[f.len - 1 - i];
-    if (ch == U'<') ch = U'>';
-    else if (ch == U'>') ch = U'<';
-    else if (ch == U'(') ch = U')';
-    else if (ch == U')') ch = U'(';
-    out[i] = ch;
-  }
-}
+// 朝向翻转：字符表镜像 + 整串倒序（现在统一由 fishRender 处理，这里不再单独实现）
 
 static void composeFish() {
   char32_t body[12];
+  int dr[12];
   for (const Fish& f : M.fish) {
     bool asleep = f.mode == F_SLEEP;
     int c0 = (int)lround(f.x);
-    int r = (int)lround(f.y);
-    const char32_t* b = f.body;
-    if (f.dir < 0) { mirrorBody(f, body); b = body; }
-    for (int i = 0; i < f.len; ++i) put(c0 + i, r, b[i], fishCharColor(f, i));
-    if (asleep) put(c0 + f.len + 1, r - 1, ((int)(M.t * 0.8) % 2 == 0) ? U'z' : U'Z', 0x2f8e89);
+    int r0 = (int)lround(f.y);
+    int n = fishRender(f, body, dr);
+    for (int i = 0; i < n; ++i) put(c0 + i, r0 + dr[i], body[i], fishCharColor(f, i));
+    if (asleep) put(c0 + n + 1, r0 - 1, ((int)(M.t * 0.8) % 2 == 0) ? U'z' : U'Z', 0x2f8e89);
     if (f.emote && f.emoteLife > 0) {
       double k = std::min(1.0, f.emoteLife / 1.2);
-      put(c0 + f.len / 2, r - 1, f.emote, mixHex(0x2b4a4a, 0xc9f7f2, k));
+      put(c0 + n / 2, r0 - 1, f.emote, mixHex(0x2b4a4a, 0xc9f7f2, k));
     }
   }
 }
@@ -398,14 +422,16 @@ static void compose() {
   clearGrid();
   drawSurface();
   drawDust();
-  drawPlants();
+  // 分层：远草/远气泡 → 鱼食 → 鱼 → 近气泡/近草 → 螃蟹 → HUD
+  drawPlants(0);
+  drawBubbles(0);
   for (const Pellet& p : M.pellets) {
     bool fade = p.age > 42 && ((int)(M.t * 4) % 2 == 0);
     put((int)lround(p.x), (int)lround(p.y), fade ? U'\u00B7' : U'*', P::pellet);
   }
-  for (const Bubble& b : M.bubbles)
-    put((int)lround(b.x), (int)lround(b.y), b.y < WATER_TOP + 2 ? U'o' : U'\u00B0', P::bubble);
   composeFish();
+  drawBubbles(1);
+  drawPlants(1); // 前景水草压在鱼身上，鱼从草后穿过去——这一层就是「纵深」
   for (const Heart& h : M.hearts) {
     double k = h.age / HEART_LIFE;
     put((int)lround(h.x), (int)lround(h.y), U'\u2665', mixHex(0xd93a78, 0xffe4ef, std::min(0.85, k)), false);
@@ -486,18 +512,18 @@ static void drawGlow(FrameBuffer& fb) {
   Atlas* at = atlasFor(L.cellW, L.cellH);
   int R = std::max(4, (int)lround(L.cellW * 1.1));
   char32_t body[12];
+  int dr[12];
   for (const Fish& f : M.fish) {
-    int c0 = (int)lround(f.x), r = (int)lround(f.y);
-    const char32_t* b = f.body;
-    if (f.dir < 0) { mirrorBody(f, body); b = body; }
+    int c0 = (int)lround(f.x), r0 = (int)lround(f.y);
+    int n = fishRender(f, body, dr); // 与 composeFish 用同一份展开结果，辉光才不会错位
     // 受惊时整条鱼炸白
     double burst = f.scare > 0 ? 1.0 : 0.0;
-    for (int i = 0; i < f.len; ++i) {
-      const Glow* g = at->glow(b[i], R);
+    for (int i = 0; i < n; ++i) {
+      const Glow* g = at->glow(body[i], R);
       if (!g) continue;
       u32 col = burst > 0 ? 0xfff0b8 : fishCharColor(f, i);
-      int bx = L.pad + (c0 + i) * L.cellW - R;
-      int by = L.pad + r * L.cellH - R;
+      int bx = L.pad + (c0 + i) * L.cellW - g->r;
+      int by = L.pad + (r0 + dr[i]) * L.cellH - g->r;
       fbAddMask(fb, bx, by, *g, col, burst > 0 ? 0.50 : 0.32);
     }
   }

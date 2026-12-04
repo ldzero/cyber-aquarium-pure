@@ -62,6 +62,14 @@ constexpr double SAT_MAX_SPEED = 14;
 constexpr double OFFLINE_SAT_RATE = 0.1;
 constexpr double FRAME_MS = 1000.0 / 15;
 
+// 气泡：全局生成预算 + 总量上限，避免受惊时铺满画面
+constexpr int BUBBLE_CAP = 12;
+constexpr double BUBBLE_RATE = 2.6;   // 每秒最多生成几颗
+constexpr double BUBBLE_BURST = 4.0;  // 预算上限（攒着也不超过这个数）
+
+// 鱼身摆动：尾部摆幅上限（单位=行），头部恒为 0
+constexpr double WAG_MAX = 0.62;
+
 enum Temper { T_SHY = 0, T_STILL = 1, T_CALM = 2, T_CLOWN = 3 };
 constexpr double PET_DWELL[4] = {0.85, 0.60, 0.55, 0.45};   // shy/still/calm/clown
 constexpr double PET_HEART_GAP[4] = {0.95, 0.78, 0.85, 0.62};
@@ -108,6 +116,17 @@ struct Fish {
   double emoteLife = 0, emoteT = 0;
   int orbit = 0;
   double restT = 0; // 吃完歇着（对应 JS 的 fullT / rest）
+
+  // ---- 游动质感（v1.4）：速度有惯性、巡游走航点、划水有节奏、身体会摆
+  double vx = 0, vy = 0;      // 平滑后的速度（格/秒）
+  double wx = 0, wy = 0;      // 巡游航点
+  double wayT = 0;            // 航点剩余时间，超时换一个
+  bool hasWay = false;
+  double effort = 1;          // 划水强度（冲刺-滑行节奏）
+  double effortTarget = 1;
+  double effortT = 0;
+  double tailPhase = 0;       // 摆尾相位
+  double wag = 0.18;          // 身体摆幅（0 = 僵硬，WAG_MAX = 很活）
 };
 
 enum CrabMode { C_SLEEP = 0, C_WANDER, C_CHASE, C_FLEE, C_DODGE };
@@ -120,9 +139,12 @@ struct Crab {
   bool escapeRow = false;
 };
 
+// 水草：kind 0 细叶 / 1 藤蔓 / 2 羽毛；layer 0 背景（暗、矮） / 1 前景（亮、高）
 struct Plant {
   double x = 0, h = 4, amp = 2, rate = 0.45, phase = 0, push = 0;
   int tone = 0, buds = 0;
+  int kind = 0, layer = 1;
+  double lean = 0; // 出生时自带的倾斜，让每根草姿态不同
 };
 
 struct Pellet {
@@ -130,7 +152,11 @@ struct Pellet {
   bool settled = false;
   int id = 0;
 };
-struct Bubble { double x = 0, y = 0, vy = 0, wob = 0; };
+// depth 0=远 1=近：决定字号、亮度、上浮速度与摆动幅度，也决定绘制层
+struct Bubble {
+  double x = 0, y = 0, vy = 0, wob = 0;
+  double r = 1, depth = 0.5, age = 0;
+};
 struct Dust { double x = 0, y = 0, vy = 0, a = 0; };
 struct Heart { double x = 0, y = 0, age = 0; };
 struct Puff { double x = 0, y = 0, age = 0; };
@@ -156,6 +182,11 @@ struct Model {
   double freshT = 0, pearlT = 0, surfaceKick = 0, surfaceCenter = COLS / 2.0;
   double tilt = 0, heave = 0;
   struct { double vx = 0, vy = 0, energy = 0; } water;
+  // 气泡预算与气石（固定冒泡点，给画面留节奏）
+  double bubbleBudget = 2.0;
+  struct Vent { double x = 0, t = 0; };
+  Vent vents[3];
+  int ventN = 0;
   // 光标（格坐标）
   struct { double x = -1, y = -1; bool inside = false; double stamp = 0; } cursor;
   // 交互状态
@@ -199,9 +230,16 @@ void pourAll();
 void stirWater(double power);
 void seedPlants();
 void seedDust();
+void seedVents();
 Fish* fishAt(int col, int row);
 bool crabAt(int col, int row);
 bool teasingCrab();
+
+// 渲染用：把一条鱼展开成「每列字形 + 每列纵向偏移（行）」，绘制与辉光共用同一份结果
+int fishRender(const Fish& f, char32_t* out, int* dr);
+
+// 水草在归一化高度 t∈(0,1] 处的横向偏移（格）。绘制与诊断共用，避免两份实现漂移。
+double plantBend(const Plant& pl, double t);
 
 // 存档
 bool stateLoad();

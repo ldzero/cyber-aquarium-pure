@@ -426,6 +426,131 @@ static int runStateTest() {
   return fail ? 1 : 0;
 }
 
+// ---------------------------------------------------------------- 运动质感诊断
+// 量化「活不活」：轨迹曲率、速度起伏、转身频率、纵向利用率、摆尾换行、
+// 水草相邻行跳格、气泡峰值。用来对比改动前后，而不是靠肉眼说感觉。
+static int runMotion() {
+  simInit(true);
+  relayout();
+  const int N = 900;           // 60 秒 @15fps
+  const double DTF = FRAME_MS / 1000.0;
+  size_t n = M.fish.size();
+
+  struct Acc {
+    double path = 0, speedSum = 0, speedSq = 0;
+    double minY = 1e9, maxY = -1e9;
+    int turns = 0, lastDir = 0;
+    // 3 秒窗口的「路径长度 / 位移」，=1 表示直线
+    double wx = 0, wy = 0, wpath = 0, curv = 0;
+    int windows = 0;
+  };
+  std::vector<Acc> a(n);
+  struct P { double x, y; };
+  std::vector<P> prev(n);
+  for (size_t i = 0; i < n; ++i) {
+    prev[i] = {M.fish[i].x, M.fish[i].y};
+    a[i].wx = M.fish[i].x;
+    a[i].wy = M.fish[i].y;
+    a[i].lastDir = M.fish[i].dir;
+  }
+
+  int tailFlips = 0;
+  int prevDr0[8];
+  for (size_t i = 0; i < n; ++i) prevDr0[i] = -99;
+
+  int modeFrames[4] = {0, 0, 0, 0};
+  int movingFrames = 0, totalFrames = 0;
+  int bubbleMax = 0;
+  double bubbleSum = 0;
+  char32_t body[12];
+  int dr[12];
+
+  for (int f = 0; f < N; ++f) {
+    simStep(DTF);
+    for (size_t i = 0; i < n && i < M.fish.size(); ++i) {
+      Fish& fi = M.fish[i];
+      double dx = fi.x - prev[i].x, dy = fi.y - prev[i].y;
+      double d = std::sqrt(dx * dx + dy * dy);
+      a[i].path += d;
+      a[i].wpath += d;
+      double sp = d / DTF;
+      a[i].speedSum += sp;
+      a[i].speedSq += sp * sp;
+      if (fi.mode >= 0 && fi.mode <= 3) modeFrames[fi.mode]++;
+      totalFrames++;
+      if (sp > 0.35) movingFrames++;
+      a[i].minY = std::min(a[i].minY, fi.y);
+      a[i].maxY = std::max(a[i].maxY, fi.y);
+      if (fi.dir != a[i].lastDir) { a[i].turns++; a[i].lastDir = fi.dir; }
+      prev[i] = {fi.x, fi.y};
+
+      if ((f + 1) % 45 == 0) {
+        double net = std::sqrt((fi.x - a[i].wx) * (fi.x - a[i].wx) + (fi.y - a[i].wy) * (fi.y - a[i].wy));
+        if (net > 0.8) { a[i].curv += a[i].wpath / net; a[i].windows++; }
+        a[i].wx = fi.x; a[i].wy = fi.y; a[i].wpath = 0;
+      }
+
+      // 摆尾：头部不动，尾部每换一行算一次「摆」
+      fishRender(fi, body, dr);
+      if (prevDr0[i] != -99 && dr[0] != prevDr0[i]) tailFlips++;
+      prevDr0[i] = dr[0];
+    }
+    bubbleMax = std::max(bubbleMax, (int)M.bubbles.size());
+    bubbleSum += (int)M.bubbles.size();
+  }
+
+  // 水草连续性：同一根草相邻两行的横向偏移差不应超过 1 格
+  int plantRows = 0, plantJumps = 0;
+  for (const Plant& pl : M.plants) {
+    int h = std::max(2, (int)lround(pl.h));
+    int prevOff = 0;
+    for (int k = 0; k < h; ++k) {
+      double t = (k + 1) / (double)h;
+      int off = (int)lround(plantBend(pl, t));
+      if (k > 0) { plantRows++; if (abs(off - prevOff) > 1) plantJumps++; }
+      prevOff = off;
+    }
+  }
+
+  printf("样本 %d 帧（60 秒），%d 条鱼，%d 株水草\n\n", N, (int)n, (int)M.plants.size());
+  printf("%-4s %8s %8s %8s %8s %8s\n", "鱼", "均速", "速度变异", "转身/分", "纵向跨度", "弯曲度");
+  for (size_t i = 0; i < n; ++i) {
+    double mean = a[i].speedSum / N;
+    double var = std::max(0.0, a[i].speedSq / N - mean * mean);
+    double cv = mean > 0.01 ? std::sqrt(var) / mean : 0;
+    printf("#%-3d %8.2f %7.0f%% %8.1f %8.1f %8.2f\n", (int)i, mean, cv * 100,
+           a[i].turns * 60.0 / (N * DTF), a[i].maxY - a[i].minY,
+           a[i].windows ? a[i].curv / a[i].windows : 0);
+  }
+  printf("\n行为占比      巡游 %.0f%% / 悬停 %.0f%% / 冲刺 %.0f%% / 睡觉 %.0f%%\n",
+         100.0 * modeFrames[0] / totalFrames, 100.0 * modeFrames[1] / totalFrames,
+         100.0 * modeFrames[2] / totalFrames, 100.0 * modeFrames[3] / totalFrames);
+  printf("真正在游       %.0f%% 的时间（速度 > 0.35 格/秒）\n", 100.0 * movingFrames / totalFrames);
+  printf("\n摆尾换行      %.1f 次/秒（旧实现恒为 0：整串字钉死在一行）\n", tailFlips / (N * DTF));
+  printf("气泡峰值      %d 颗，平均 %.1f 颗（旧实现上限 40，实测常驻 20+）\n",
+         bubbleMax, bubbleSum / N);
+  printf("水草跳格      %d / %d 行（%.1f%%）\n", plantJumps, plantRows,
+         100.0 * plantJumps / std::max(1, plantRows));
+  printf("气石          %d 个\n", M.ventN);
+
+  // 摆尾样例：直接打印每条鱼的字形与纵向偏移，肉眼可核
+  printf("\n摆尾样例（鱼#0 强制巡游，连续 10 帧；括号内为该字符相对基准行的偏移）\n");
+  if (!M.fish.empty()) { M.fish[0].mode = F_CRUISE; M.fish[0].modeT = 9; }
+  for (int i = 0; i < 10; ++i) {
+    simStep(DTF);
+    if (M.fish.empty()) break;
+    fishRender(M.fish[0], body, dr);
+    printf("  ");
+    for (int c = 0; c < M.fish[0].len; ++c) {
+      char u8[8] = {};
+      WideCharToMultiByte(CP_UTF8, 0, (LPCWCH)&body[c], 1, u8, 8, nullptr, nullptr);
+      printf("%s(%+d) ", u8, dr[c]);
+    }
+    printf("\n");
+  }
+  return 0;
+}
+
 static int runShots(const wchar_t* dir) {
   simInit(true);
   relayout();
@@ -472,6 +597,16 @@ static int runShots(const wchar_t* dir) {
                      .c_str(),
             bg);
   }
+
+  // 满缸状态（8 条鱼，中尺寸）——跟仓库里那份 8 条鱼的原版截图可直接对比
+  M.sizeIdx = 1;
+  relayout();
+  M.cursor.inside = false; // 别让光标把鱼都吸到一处，否则看不出自然分布
+  while ((int)M.fish.size() < 8) addFish(-1, rnd(50, 90));
+  for (int i = 0; i < 150; ++i) simStep(FRAME_MS / 1000.0);
+  paint(g_fb);
+  saveBmp(g_fb, (p + L"\\shot-9-busy.bmp").c_str(), bg);
+
   printf("截图已写入 %ls\n", p.c_str());
   return 0;
 }
@@ -497,6 +632,12 @@ int main() {
     if (!wcscmp(argv[1], L"--bench")) {
       console = true;
       int rc = runBench(argc > 2 ? _wtoi(argv[2]) : 3);
+      LocalFree(argv);
+      return rc;
+    }
+    if (!wcscmp(argv[1], L"--motion")) {
+      console = true;
+      int rc = runMotion();
       LocalFree(argv);
       return rc;
     }

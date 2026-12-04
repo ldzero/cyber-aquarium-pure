@@ -129,6 +129,13 @@ void addFish(int temper, double satiety) {
   f.mode = F_CRUISE;
   f.modeT = rnd(2, 5);
   f.id = t == T_CLOWN ? 1 : nextId();
+  // 游动质感：出生就带一点朝向和速度，不要从零启动
+  f.vx = f.dir * f.base * FISH_SPEED * rnd(0.5, 0.9);
+  f.vy = rnd(-0.08, 0.08);
+  f.tailPhase = rnd(0, 6.28);
+  f.wag = 0.2;
+  f.effort = rnd(0.8, 1.15);
+  f.effortT = rnd(0.4, 1.2);
 
   // 身份配色（出生定死）：小丑鱼条纹 / 双色 / 彩虹 / 单色
   static const u32 CLOWN_BANDS[7] = {0xff2d00, 0xffe9a8, 0xff5a00, 0xff7a00, 0xffe9a8, 0x240800, 0xff8a1f};
@@ -168,11 +175,42 @@ void spawnPellet(double x, double y) {
   M.pellets.push_back(p);
 }
 
-void spawnBubble(double x, double y) {
-  if (M.bubbles.size() > 40) return;
+// 生成一颗气泡。depth 0=远 1=近，-1 表示随机；受全局预算与总量上限约束
+static void spawnBubbleAt(double x, double y, double depth) {
+  if ((int)M.bubbles.size() >= BUBBLE_CAP) return;
+  if (M.bubbleBudget < 1.0) return;
+  M.bubbleBudget -= 1.0;
   Bubble b;
-  b.x = x; b.y = y; b.vy = -(0.9 + rnd(0, 0.9)); b.wob = rnd(0, 6.28);
+  b.x = x;
+  b.y = y;
+  b.depth = depth < 0 ? rnd(0, 1) : clampd(depth, 0, 1);
+  b.r = 0.65 + b.depth * 1.25 + rnd(0, 0.2);
+  b.vy = -(1.5 + b.depth * 1.35 + rnd(0, 0.5)); // 近处的气泡更大更快
+  b.wob = rnd(0, 6.28);
   M.bubbles.push_back(b);
+}
+void spawnBubble(double x, double y) { spawnBubbleAt(x, y, -1); }
+
+// 气石：固定在沙面的冒泡点，给气泡一个来源和节奏，而不是到处随机冒
+void seedVents() {
+  M.ventN = rndi(2, 3);
+  double lo = 3.0, hi = COLS - 4.0;
+  for (int i = 0; i < M.ventN; ++i) {
+    // 把水面等分，每个气石落在自己那一段里，避免挤在一块
+    double a = lo + (hi - lo) * i / M.ventN;
+    double b = lo + (hi - lo) * (i + 1) / M.ventN;
+    M.vents[i].x = rnd(a + 1.0, b - 1.0);
+    M.vents[i].t = rnd(0.4, 2.6);
+  }
+}
+
+static void stepVents(double dt) {
+  for (int i = 0; i < M.ventN; ++i) {
+    M.vents[i].t -= dt;
+    if (M.vents[i].t > 0) continue;
+    M.vents[i].t = rnd(1.3, 2.8);
+    spawnBubbleAt(M.vents[i].x + rnd(-0.25, 0.25), WATER_BOTTOM - 0.3, rnd(0.55, 1.0));
+  }
 }
 
 void seedDust() {
@@ -187,20 +225,51 @@ void seedDust() {
   }
 }
 
+// 水草不再是「随机撒 6~9 根」：先选 3~4 个落脚点（彼此至少隔 6.5 格），
+// 每个落脚点长 2~3 根同色同相的草，成丛；再分前后两层，远景矮而暗、近景高而亮。
 void seedPlants() {
   M.plants.clear();
-  int n = rndi(6, 9);
-  for (int i = 0; i < n; ++i) {
-    Plant p;
-    p.x = rnd(3, COLS - 4);
-    p.h = rnd(3, 8);
-    p.amp = rnd(1.2, 3.2);
-    p.rate = rnd(0.3, 0.7);
-    p.phase = rnd(0, 6.28);
-    p.tone = rndi(0, 3);
-    p.buds = rnd(0, 1) < 0.6 ? 1 : 0;
-    M.plants.push_back(p);
+  int clusters = rndi(4, 5);
+  double cx[6] = {};
+  int nc = 0;
+  for (int c = 0; c < clusters; ++c) {
+    double x = 0;
+    bool ok = false;
+    for (int tryI = 0; tryI < 14 && !ok; ++tryI) {
+      x = rnd(4.0, COLS - 5.0);
+      ok = true;
+      for (int j = 0; j < nc; ++j)
+        if (std::fabs(x - cx[j]) < 6.5) { ok = false; break; }
+    }
+    if (!ok) continue;
+    cx[nc++] = x;
+
+    int tone = rndi(0, 3);
+    bool front = rnd(0, 1) < 0.45;
+    int count = rndi(3, 4);
+    double phase = x * 0.34; // 同一丛同相；整片水草随 x 缓慢错相 → 一道水流扫过去
+    double hBase = front ? rnd(5.5, 8.0) : rnd(3.5, 5.5);
+    for (int b = 0; b < count; ++b) {
+      Plant p;
+      p.layer = front ? 1 : 0;
+      // 一丛共用根部（只差零点几格，多半落在同一列），靠固定的发散角把梢部拆开：
+      // 下半截连成一片、上半截分出几支，才像一株草而不是几根并排的吸管
+      double fan = (b - (count - 1) / 2.0);
+      p.x = clampd(x + fan * 0.22, 2.0, COLS - 3.0);
+      p.h = std::max(2.0, hBase + rnd(-0.7, 0.7) - std::fabs(fan) * 0.45);
+      p.amp = front ? rnd(0.7, 1.45) : rnd(0.4, 0.9);
+      p.rate = rnd(0.32, 0.58);
+      p.phase = phase + rnd(-0.12, 0.12);
+      p.lean = fan * 0.72 + rnd(-0.12, 0.12);
+      p.tone = tone;
+      p.kind = rndi(0, 2);
+      p.buds = (b == 0 && rnd(0, 1) < 0.5) ? 1 : 0;
+      M.plants.push_back(p);
+    }
   }
+  // 后排先画，顺序稳定
+  std::stable_sort(M.plants.begin(), M.plants.end(),
+                   [](const Plant& a, const Plant& b) { return a.layer < b.layer; });
 }
 
 // ---------------------------------------------------------------- 查询
@@ -220,6 +289,40 @@ bool crabAt(int col, int row) {
   return col >= x0 - 0.4 && col <= x0 + 9 - 0.6;
 }
 double crabCX() { return M.crab.x + 4.5; }
+
+// 水草弯曲：底部 35% 保持竖直（茎从沙里长出来的部分是直的），
+// 往上才开始弯，弯曲量按幂次向梢部放大。
+double plantBend(const Plant& pl, double t) {
+  double u = std::max(0.0, (t - 0.28) / 0.72);
+  return std::sin(M.t * pl.rate + pl.phase - t * 1.25) * pl.amp * std::pow(u, 1.3) +
+         pl.push * std::pow(u, 1.15) + pl.lean * u * u;
+}
+
+// 把一条鱼展开成「每列字形 + 每列纵向偏移（行）」：绘制与辉光必须用同一份，
+// 否则辉光会和字形错位。offsets 让整串字不再钉死在一条水平线上——尾巴会摆。
+int fishRender(const Fish& f, char32_t* out, int* dr) {
+  int n = f.len;
+  for (int i = 0; i < n; ++i) {
+    char32_t ch;
+    if (f.dir < 0) {
+      ch = f.body[n - 1 - i];
+      if (ch == U'<') ch = U'>';
+      else if (ch == U'>') ch = U'<';
+      else if (ch == U'(') ch = U')';
+      else if (ch == U')') ch = U'(';
+    } else {
+      ch = f.body[i];
+    }
+    out[i] = ch;
+    // i=0 是尾、i=n-1 是头：摆幅按幂次衰减，头部恒为 0
+    // pow 3.2 让偏移几乎只落在最后那一个「尾鳍」字符上：整条鱼还是一整串，
+    // 只有尾巴在甩；否则尾鳍会把 `><` 上下拆开，鱼就散架了
+    double k = 1.0 - i / (double)std::max(1, n - 1);
+    double amp = f.wag * std::pow(k, 3.2);
+    dr[i] = (int)std::lround(std::sin(f.tailPhase - i * 0.85) * amp);
+  }
+  return n;
+}
 
 bool teasingCrab() {
   const Crab& cr = M.crab;
@@ -246,6 +349,7 @@ static void pickMode(Fish& f) {
     }
   }
   f.think = rnd(0.3, 1.2);
+  f.hasWay = false; // 换状态就换一条新路线，避免每轮都走同一条
 }
 
 void scareFish(Fish& f) {
@@ -334,6 +438,56 @@ static bool cursorPull(Fish& f, double dt) {
   f.mode = F_CRUISE;
   f.modeT = std::max(f.modeT, 1.5);
   return true;
+}
+
+// ---------------------------------------------------------------- 巡游转向
+// 航点：随机挑一个「够远」的点，鱼以有限加速度朝它游，到了就换下一个。
+// 这是「不再走固定直线、每次落点都一样」的关键——路径变成弧线，落点每轮都不同。
+static void pickWay(Fish& f) {
+  double bx = f.x, by = f.y, bestD = -1;
+  // 约一半的航点故意选在「另一半水深」：这样鱼会真的横穿水层，
+  // 而不是永远在自己那两三行里来回，纵向跨度才有变化
+  bool crossLayer = rnd(0, 1) < 0.55;
+  double yLo = WATER_TOP + 1.6, yHi = WATER_BOTTOM - 1.0;
+  if (crossLayer) {
+    if (f.y < (yLo + yHi) * 0.5) yLo = std::max(yLo, f.y + 4.5);
+    else yHi = std::min(yHi, f.y - 4.5);
+    if (yHi - yLo < 2) { yLo = WATER_TOP + 1.6; yHi = WATER_BOTTOM - 1.0; }
+  }
+  for (int i = 0; i < 7; ++i) {
+    double nx = rnd(1.2, COLS - f.len - 1.2);
+    double ny = rnd(yLo, yHi);
+    double d = std::fabs(nx - f.x) + std::fabs(ny - f.y) * 0.85;
+    if (d > bestD) { bestD = d; bx = nx; by = ny; }
+    if (d > 13) { bx = nx; by = ny; break; }
+  }
+  f.wx = bx;
+  f.wy = by;
+  f.hasWay = true;
+  f.wayT = rnd(8, 15);
+}
+
+// 速度朝「指向航点的目标速度」指数靠拢 → 转向有惯性，走弧线而不是折线
+static void steerTo(Fish& f, double sp, double dt, double accel) {
+  if (!f.hasWay || f.wayT <= 0) pickWay(f);
+  double ux = f.wx - f.x, uy = f.wy - f.y;
+  double d = std::sqrt(ux * ux + uy * uy);
+  if (d < 1.1) { pickWay(f); ux = f.wx - f.x; uy = f.wy - f.y; d = std::sqrt(ux * ux + uy * uy); }
+  if (d < 0.001) { ux = (double)f.dir; uy = 0; d = 1; }
+  ux /= d; uy /= d;
+
+  double k = 1.0 - std::exp(-accel * dt);
+  f.vx += (ux * sp - f.vx) * k;
+  f.vy += (uy * sp * 0.70 - f.vy) * k; // 纵向给七成：横着游为主，但上下也敢走
+  f.x += f.vx * dt;
+  f.y += f.vy * dt;
+  f.wayT -= dt;
+  if (std::fabs(f.vx) > 0.10) f.dir = f.vx > 0 ? 1 : -1;
+
+  if (f.x < 0.4) { f.x = 0.4; f.vx = std::fabs(f.vx); pickWay(f); }
+  else if (f.x > COLS - f.len - 0.4) { f.x = COLS - f.len - 0.4; f.vx = -std::fabs(f.vx); pickWay(f); }
+  if (f.y < WATER_TOP + 1.3) { f.y = WATER_TOP + 1.3; if (f.vy < 0) f.vy = std::fabs(f.vy); }
+  else if (f.y > WATER_BOTTOM - 0.4) { f.y = WATER_BOTTOM - 0.4; if (f.vy > 0) f.vy = -std::fabs(f.vy); }
 }
 
 static void stepFish(Fish& f, double dt) {
@@ -458,27 +612,33 @@ static void stepFish(Fish& f, double dt) {
   if (f.modeT <= 0) pickMode(f);
   switch (f.mode) {
     case F_CRUISE: {
-      double sp = f.base * speedMul;
-      f.x += f.dir * sp * dt;
-      double targetY = f.y + std::sin(M.t * 0.7 + f.seed) * 0.9;
-      targetY = clampd(targetY, WATER_TOP + 1.4, WATER_BOTTOM - 0.4);
-      f.y += clampd(targetY - f.y, -0.8 * dt, 0.8 * dt);
-      if (f.x < 0) { f.x = 0; f.dir = 1; }
-      if (f.x > COLS - f.len) { f.x = COLS - f.len; f.dir = -1; }
+      // 划水节奏：发力 → 滑行 → 再发力，速度在 ±30% 之间起伏，
+      // 不再是一条匀速直线
+      f.effortT -= dt;
+      if (f.effortT <= 0) { f.effortTarget = rnd(0.55, 1.32); f.effortT = rnd(0.45, 1.5); }
+      f.effort += (f.effortTarget - f.effort) * std::min(1.0, dt * 3.6);
+      steerTo(f, f.base * speedMul * f.effort, dt, 2.6);
       break;
     }
     case F_IDLE:
-      f.y += std::sin(M.t * 1.6 + f.seed) * 0.22 * dt;
+      // 原地悬停：绕一个小圈微微漂移，尾鳍继续摆——不是一动不动
+      f.vx *= std::exp(-3.6 * dt);
+      f.vy *= std::exp(-3.6 * dt);
+      f.x += std::cos(M.t * 0.85 + f.seed * 1.7) * 0.42 * dt;
+      f.y += std::sin(M.t * 1.15 + f.seed) * 0.55 * dt;
+      if (std::fabs(f.vx) > 0.22) f.dir = f.vx > 0 ? 1 : -1;
       break;
     case F_BURST: {
-      double sp = f.base * speedMul * 2.9;
-      f.x += f.dir * sp * dt;
-      if (f.x < 0) { f.x = 0; f.dir = 1; }
-      if (f.x > COLS - f.len) { f.x = COLS - f.len; f.dir = -1; }
+      f.effortT -= dt;
+      if (f.effortT <= 0) { f.effortTarget = rnd(1.2, 1.6); f.effortT = rnd(0.5, 1.1); }
+      f.effort += (f.effortTarget - f.effort) * std::min(1.0, dt * 5.0);
+      steerTo(f, f.base * speedMul * 2.6, dt, 4.6);
       break;
     }
     case F_SLEEP:
       f.y = clampd(f.y + std::sin(M.t * 0.9 + f.seed) * 0.12 * dt, WATER_TOP + 1.6, WATER_BOTTOM - 0.6);
+      f.vx *= std::exp(-2.6 * dt);
+      f.vy = 0;
       break;
   }
   f.x = clampd(f.x, 0, COLS - f.len);
@@ -589,9 +749,11 @@ static void stepPellets(double dt) {
 static void stepBubbles(double dt) {
   for (int i = (int)M.bubbles.size() - 1; i >= 0; --i) {
     Bubble& b = M.bubbles[i];
+    b.age += dt;
     b.y += b.vy * dt;
-    b.x += std::sin(M.t * 2.2 + b.wob) * 0.3 * dt;
-    if (b.y < WATER_TOP + 0.2) M.bubbles.erase(M.bubbles.begin() + i);
+    // 越近的气泡摆得越大（视差），远处的几乎是直着上去
+    b.x += std::sin(M.t * (1.6 + b.depth * 1.4) + b.wob) * (0.14 + b.depth * 0.40) * dt;
+    if (b.y < WATER_TOP + 0.2 || b.age > 30) M.bubbles.erase(M.bubbles.begin() + i);
   }
 }
 
@@ -789,14 +951,20 @@ void simStep(double dt) {
   QueryPerformanceCounter((LARGE_INTEGER*)&t0);
 
   M.freshT = std::max(0.0, M.freshT - dt);
+  M.bubbleBudget = std::min(BUBBLE_BURST, M.bubbleBudget + BUBBLE_RATE * dt);
   stepPellets(dt);
   stepPetting(dt);
   stepBumps(dt);
+  stepVents(dt);
   for (Fish& f : M.fish) {
     double x0 = f.x, y0 = f.y;
     stepFish(f, dt);
     double speed = std::min(SAT_MAX_SPEED, std::sqrt((f.x - x0) * (f.x - x0) + (f.y - y0) * (f.y - y0)) / std::max(1e-6, dt));
     f.satiety = clampd(f.satiety - (SAT_DRAIN + speed * SAT_MOVE_DRAIN) * dt, 0, 100);
+    // 摆尾：相位推进与实际游速挂钩，动得越快摆得越明显
+    f.tailPhase += dt * (1.25 + speed * 1.55);
+    f.wag = (f.mode == F_SLEEP || f.petT > 0) ? 0.15
+                                              : clampd(0.38 + speed * 0.26, 0.38, WAG_MAX);
   }
   stepHearts(dt);
   stepPuffs(dt);
@@ -836,16 +1004,18 @@ void simInit(bool fresh) {
   if (!fresh && stateLoad()) {
     // 离线饥饿
     seedDust();
+    seedVents();
     return;
   }
   M.sandSeed = rndi(1, 999);
   seedPlants();
   seedDust();
+  seedVents();
   addFish(T_CLOWN, 4);
   addFish(-1, rnd(18, 25));
   addFish(-1, rnd(18, 25));
   M.crab.x = rnd(2.5, 30);
-  for (int i = 0; i < 4; ++i) spawnBubble(rnd(3, COLS - 4), rnd(WATER_TOP + 2, WATER_BOTTOM));
+  for (int i = 0; i < 2; ++i) spawnBubbleAt(rnd(3, COLS - 4), rnd(WATER_TOP + 2, WATER_BOTTOM), rnd(0.4, 1));
 }
 
 void stateSave() {
@@ -872,7 +1042,8 @@ void stateSave() {
     fprintf(f, "fish=%d|%d|%d|%s|%.2f\n", fi.id, (int)fi.temper, fi.len, body, fi.satiety);
   }
   for (const Plant& p : M.plants)
-    fprintf(f, "plant=%.2f|%.2f|%d|%.2f|%.2f|%d\n", p.x, p.h, p.tone, p.amp, p.rate, p.buds);
+    fprintf(f, "plant=%.2f|%.2f|%d|%.2f|%.2f|%d|%d|%d|%.2f\n",
+            p.x, p.h, p.tone, p.amp, p.rate, p.buds, p.kind, p.layer, p.lean);
   fclose(f);
 }
 
@@ -926,8 +1097,15 @@ bool stateLoad() {
       }
     } else if (!strncmp(line, "plant=", 6)) {
       Plant p;
-      if (sscanf(line + 6, "%lf|%lf|%d|%lf|%lf|%d", &p.x, &p.h, &p.tone, &p.amp, &p.rate, &p.buds) >= 6)
+      // 老存档只有 6 个字段：kind/layer/lean 用默认值补上，保证能读
+      int kind = 0, layer = 1;
+      double lean = 0;
+      int got = sscanf(line + 6, "%lf|%lf|%d|%lf|%lf|%d|%d|%d|%lf",
+                       &p.x, &p.h, &p.tone, &p.amp, &p.rate, &p.buds, &kind, &layer, &lean);
+      if (got >= 6) {
+        if (got >= 9) { p.kind = kind; p.layer = layer; p.lean = lean; }
         M.plants.push_back(p);
+      }
     }
   }
   fclose(f);
