@@ -32,6 +32,11 @@ struct Layout {
 };
 Layout layoutFor(const wchar_t* name);
 
+// 鱼的三种画法互斥：0 = 网格字符（原版） 1 = 像素扫掠 2 = 符号动态。
+// paint() 里像素鱼优先，两个布尔同开时符号动态会被无声压掉 —— 所以只走这里改。
+void renderModeSet(int m);
+int renderModeGet();
+
 // ---------------------------------------------------------------- 调色板（对应 app.js 的 P）
 namespace P {
 constexpr u32 frame = 0x1f8f8a, frameHi = 0x63f7e8;
@@ -188,7 +193,8 @@ struct Model {
   bool pixelFish = true;
   // 字形拼接时是否启用「逐字位移/旋转/等比缩放」的动态（移植自 fishlab）。
   // 关掉就退回原来整串钉在字符网格上的画法，方便 A/B 对比。
-  bool glyphMotion = true;
+  // 注意：和 pixelFish 是**互斥**的，都通过 renderModeSet() 改，别单独赋值。
+  bool glyphMotion = false;
   // 生物
   std::vector<Fish> fish;
   Crab crab;
@@ -363,6 +369,10 @@ const wchar_t* menuLabel(int id);
 int menuHit(double px, double py, int* subOut); // 设备像素 → 项索引，-1 表示未命中
 void menuInvoke(int id);
 void menuSetSize(int idx);
+int menuSelfTest();   // 菜单几何自检：逐行把中心点喂回 menuHit
+bool menuHitPanel(double px, double py);              // 点是否落在菜单面板内
+bool menuRowCenter(int id, double* cx, double* cy);  // 测试用：菜单项中心点
+bool menuDotCenter(int k, double* cx, double* cy);     // 测试用：尺寸圆点中心
 double menuWidth();
 double menuHeight();
 void drawOverlay(FrameBuffer& fb);

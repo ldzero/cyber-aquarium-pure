@@ -987,6 +987,9 @@ void simStep(double dt) {
 
 // ---------------------------------------------------------------- 初始化 / 存档
 static std::wstring statePath() {
+  // 测试可以把它指到临时文件，免得自检/点击测试把用户真正的鱼缸状态覆盖掉
+  const wchar_t* override = _wgetenv(L"CYBER_AQUARIUM_STATE");
+  if (override && *override) return override;
   // 注意：MinGW 的 swprintf 里 %s 会被当成窄字符串，这里必须手工拼宽字符串
   const wchar_t* appdata = _wgetenv(L"APPDATA");
   std::wstring dir = appdata ? appdata : L".";
@@ -1054,6 +1057,13 @@ void stateSave() {
   fclose(f);
 }
 
+void renderModeSet(int m) {
+  M.pixelFish = (m == 1);
+  M.glyphMotion = (m == 2);
+}
+
+int renderModeGet() { return M.pixelFish ? 1 : (M.glyphMotion ? 2 : 0); }
+
 bool stateLoad() {
   FILE* f = _wfopen(statePath().c_str(), L"rb");
   if (!f) return false;
@@ -1118,6 +1128,8 @@ bool stateLoad() {
     }
   }
   fclose(f);
+  // 老存档可能两个开关注都是 1（那时像素鱼会静默压掉符号动态），统一归到像素鱼
+  if (M.pixelFish && M.glyphMotion) renderModeSet(1);
   if (M.fish.empty()) return false;
   if (M.plants.empty()) seedPlants();
   return any;

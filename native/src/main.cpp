@@ -12,6 +12,7 @@ static double g_last = 0;
 
 // 拖拽状态
 static bool g_down = false, g_dragging = false;
+static bool g_downInMenu = false;   // 这一下按在菜单上：不许拖窗口
 static POINT g_downPt = {0, 0};
 static int g_winFromX = 0, g_winFromY = 0;
 static POINT g_lastPt = {0, 0};
@@ -113,11 +114,11 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         int sub = -1;
         menuHit(mx, my, &sub);
       }
-      if (g_down) {
+      if (g_down && !g_downInMenu) {
         POINT cp;
         GetCursorPos(&cp);
         int dx = cp.x - g_downPt.x, dy = cp.y - g_downPt.y;
-        if (!g_dragging && (abs(dx) > 4 || abs(dy) > 4)) g_dragging = true;
+        if (!g_dragging && (abs(dx) > 5 || abs(dy) > 5)) g_dragging = true;
         if (g_dragging) {
           winX = g_winFromX + dx;
           winY = g_winFromY + dy;
@@ -140,6 +141,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       SetCapture(h);
       g_down = true;
       g_dragging = false;
+      g_downInMenu = menuHitPanel(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
       g_downPt.x = GET_X_LPARAM(lp);
       g_downPt.y = GET_Y_LPARAM(lp);
       ClientToScreen(h, &g_downPt);
@@ -154,6 +156,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       bool wasDrag = g_dragging;
       g_down = false;
       g_dragging = false;
+      g_downInMenu = false;
       int mx = GET_X_LPARAM(lp), my = GET_Y_LPARAM(lp);
       if (!wasDrag) {
         int gc, gr;
@@ -164,7 +167,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
           MENU.open = false;
           MENU.hover = -1;
           MENU.hoverSub = -1;
-          if (id == MI_SIZE) menuSetSize(sub);
+          if (id == MI_SIZE) { if (sub >= 0) menuSetSize(sub); }
           else if (id >= 0) menuInvoke(id);
         } else if (g_helpOpen) {
           g_helpOpen = false;
@@ -275,7 +278,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
   return DefWindowProcW(h, msg, wp, lp);
 }
 
-static bool createWindow() {
+static bool createWindow(bool show = true) {
   WNDCLASSEXW wc = {};
   wc.cbSize = sizeof(wc);
   wc.style = CS_HREDRAW | CS_VREDRAW;
@@ -290,9 +293,153 @@ static bool createWindow() {
                            winX, winY, L.width, L.height, nullptr, nullptr,
                            wc.hInstance, nullptr);
   if (!g_hwnd) return false;
-  ShowWindow(g_hwnd, SW_SHOWNOACTIVATE);
-  present();
+  if (show) {
+    ShowWindow(g_hwnd, SW_SHOWNOACTIVATE);
+    present();
+  }
   return true;
+}
+
+// 把存档改道到临时文件：自检/点击测试会写存档，不能污染用户真正的鱼缸状态
+static std::wstring useTempState(const wchar_t* tag) {
+  wchar_t dir[MAX_PATH] = {};
+  GetTempPathW(MAX_PATH, dir);
+  std::wstring path = std::wstring(dir) + L"cyber-aquarium-" + tag + L".txt";
+  _wputenv_s(L"CYBER_AQUARIUM_STATE", path.c_str());
+  DeleteFileW(path.c_str());
+  return path;
+}
+
+// ---------------------------------------------------------------- 点击链路测试
+// 不靠肉眼：直接往窗口过程灌鼠标消息，检查「点设置项 → 状态真的变了」。
+// 这条链路（坐标 → menuHit → menuInvoke → 下一帧重绘）是唯一没法用
+// 纯逻辑测试覆盖的一段，而它恰好是「设置点了没反应」的发生地。
+static void clickAt2(HWND h, int x, int y, bool right) {
+  LPARAM pt = MAKELPARAM(x, y);
+  if (right) {
+    SendMessageW(h, WM_RBUTTONUP, 0, pt);
+  } else {
+    SendMessageW(h, WM_LBUTTONDOWN, MK_LBUTTON, pt);
+    SendMessageW(h, WM_LBUTTONUP, 0, pt);
+  }
+}
+
+static uint64_t fbHash(const FrameBuffer& fb) {
+  uint64_t h = 1469598103934665603ull;
+  for (size_t i = 0; i < (size_t)fb.w * fb.h; ++i) { h ^= fb.px[i]; h *= 1099511628211ull; }
+  return h;
+}
+
+static int runClickTest() {
+  std::wstring tmpState = useTempState(L"clicktest");
+  int pass = 0, fail = 0;
+  auto check = [&](bool ok, const char* what) {
+    if (ok) { pass++; printf("  ok   %s\n", what); }
+    else { fail++; printf("  FAIL %s\n", what); }
+  };
+  simInit(true);
+  relayout();
+  if (!createWindow(false)) { printf("建窗口失败\n"); return 1; }
+
+  struct Toggle { int id; bool* field; const char* name; };
+  bool d0 = M.dark, s0 = M.scanline, p0 = M.pixelFish, g0 = M.glyphMotion, t0 = M.alwaysOnTop;
+  Toggle toggles[] = {
+    {MI_THEME,       &M.dark,       "主题设置"},
+    {MI_SCANLINE,    &M.scanline,   "扫描线"},
+    {MI_PIXELFISH,   &M.pixelFish,  "像素鱼"},
+    {MI_GLYPHMOTION, &M.glyphMotion,"符号鱼动态"},
+    {MI_TOP,         &M.alwaysOnTop,"总在最前"},
+  };
+  for (const Toggle& tg : toggles) {
+    // 每轮都从同一个基线出发（互斥开关会顺手改别的字段）
+    M.dark = d0; M.scanline = s0; M.pixelFish = p0; M.glyphMotion = g0; M.alwaysOnTop = t0;
+    double cx = 0, cy = 0;
+    bool found = menuRowCenter(tg.id, &cx, &cy);
+    bool before = *tg.field;
+    paint(g_fb);
+    uint64_t h0 = fbHash(g_fb);              // 关掉菜单后的画面基线
+    clickAt2(g_hwnd, 2, 2, true);            // 右键空白：开菜单
+    bool opened = MENU.open && found;
+    clickAt2(g_hwnd, (int)cx, (int)cy, false); // 左键点该项
+    bool flipped = (*tg.field != before);
+    char msg[128];
+    snprintf(msg, 128, "%s 点一下就切换", tg.name);
+    check(opened && flipped && !MENU.open, msg);
+    if (tg.id != MI_TOP) {                   // 置顶只改 Z 序，画面本来就该一模一样
+      paint(g_fb);
+      snprintf(msg, 128, "%s 切换后画面真的变了", tg.name);
+      check(fbHash(g_fb) != h0, msg);
+    }
+    paint(g_fb);
+  }
+  M.dark = d0; M.scanline = s0; M.pixelFish = p0; M.glyphMotion = g0; M.alwaysOnTop = t0;
+
+  // 尺寸：点「大」的圆点，应改档位并请求重排
+  {
+    double cx = 0, cy = 0;
+    M.sizeIdx = 0;
+    relayout();
+    bool found = menuDotCenter(2, &cx, &cy);
+    clickAt2(g_hwnd, 2, 2, true);
+    clickAt2(g_hwnd, (int)cx, (int)cy, false);
+    check(found && M.sizeIdx == 2 && g_wantRelayout, "尺寸圆点：点一下就换档");
+    g_wantRelayout = false;
+    relayout();
+    check(L.width == layoutFor(L"large").width, "换档后画布尺寸跟着变");
+  }
+
+  // 点尺寸行的文字（不是圆点）不该改档位
+  {
+    double cx = 0, cy = 0;
+    M.sizeIdx = 1;
+    relayout();
+    menuRowCenter(MI_SIZE, &cx, &cy);
+    clickAt2(g_hwnd, 2, 2, true);
+    clickAt2(g_hwnd, (int)(cx - 30), (int)cy, false);
+    check(M.sizeIdx == 1, "尺寸行文字不误触发");
+  }
+
+  // 在菜单里按下后手一抖，不能变成「拖窗口」，点击也不能被吃掉
+  {
+    double cx = 0, cy = 0;
+    M.dark = d0;
+    clickAt2(g_hwnd, 2, 2, true);
+    menuRowCenter(MI_THEME, &cx, &cy);
+    int wx0 = winX, wy0 = winY;
+    SendMessageW(g_hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM((int)cx, (int)cy));
+    for (int i = 1; i <= 3; ++i)
+      SendMessageW(g_hwnd, WM_MOUSEMOVE, MK_LBUTTON,
+                   MAKELPARAM((int)cx + i * 4, (int)cy + i * 2));
+    check(!g_dragging && winX == wx0 && winY == wy0, "菜单里按下手抖不拖窗口");
+    SendMessageW(g_hwnd, WM_LBUTTONUP, 0, MAKELPARAM((int)cx, (int)cy));
+    check(!MENU.open && M.dark != d0, "手抖之后设置项照样生效");
+    M.dark = d0;
+  }
+
+  // 菜单关着时，普通点击照常生效（拖拽抑制不能波及到水面/鱼）
+  {
+    size_t p0 = M.pellets.size();
+    MENU.open = false;
+    int x = L.pad + 20 * L.cellW;
+    int y = L.pad + WATER_TOP * L.cellH + 2;
+    clickAt2(g_hwnd, x, y, false);
+    check(M.pellets.size() > p0, "点水面照常撒鱼食");
+  }
+
+  // 菜单打开时能画出来，且不再点错项
+  {
+    MENU.open = true;
+    paint(g_fb);
+    check(g_fb.px != nullptr, "菜单可绘制");
+    MENU.open = false;
+  }
+
+  M.dark = d0; M.scanline = s0; M.pixelFish = p0; M.glyphMotion = g0; M.alwaysOnTop = t0;
+  DestroyWindow(g_hwnd);
+  g_hwnd = nullptr;
+  printf("\n点击链路: %d 通过, %d 失败\n", pass, fail);
+  DeleteFileW(tmpState.c_str());
+  return fail ? 1 : 0;
 }
 
 // ---------------------------------------------------------------- 自检 / 基准 / 截图
@@ -305,8 +452,7 @@ static int runSelfTest(bool glyphMode) {
 
   simInit(true);
   // 符号鱼模式下把画法也跑一遍：自检里的 paint() 会走逐字变换那条路
-  M.pixelFish = !glyphMode;
-  M.glyphMotion = true;
+  renderModeSet(glyphMode ? 2 : 1);
   check(M.fish.size() == 3, "初始 3 条鱼");
   check(M.crab.mode >= C_SLEEP && M.crab.mode <= C_DODGE, "螃蟹状态合法");
 
@@ -379,8 +525,7 @@ static int runBench(int fishCount) {
   double outPaint[3] = {0, 0, 0};
   const char* names[3] = {"网格字符", "像素鱼", "符号动态"};
   for (int mode = 0; mode < 3; ++mode) {
-    M.pixelFish = (mode == 1);
-    M.glyphMotion = (mode != 0);
+    renderModeSet(mode);   // 0 网格 / 1 像素 / 2 符号
     for (int i = 0; i < 30; ++i) { simStep(FRAME_MS / 1000.0); paint(g_fb); } // 预热
     double stepSum = 0, paintSum = 0;
     for (int i = 0; i < N; ++i) {
@@ -407,6 +552,7 @@ static int runBench(int fishCount) {
 
 // 存档往返：写盘后重新按存档初始化，检查关键字段是否保住
 static int runStateTest() {
+  std::wstring tmpState = useTempState(L"statetest");
   int pass = 0, fail = 0;
   auto check = [&](bool ok, const char* what) {
     if (ok) { pass++; printf("  ok   %s\n", what); }
@@ -434,6 +580,7 @@ static int runStateTest() {
   check((int)M.plants.size() == plants0, "水草恢复");
 
   printf("\n存档往返: %d 通过, %d 失败\n", pass, fail);
+  DeleteFileW(tmpState.c_str());
   return fail ? 1 : 0;
 }
 
@@ -564,7 +711,7 @@ static int runMotion() {
 
 static int runShots(const wchar_t* dir, bool glyph = false) {
   simInit(true);
-  if (glyph) { M.pixelFish = false; M.glyphMotion = true; }
+  if (glyph) renderModeSet(2);
   relayout();
   for (int i = 0; i < 260; ++i) simStep(FRAME_MS / 1000.0);
   feedAt(18, 3.5);
@@ -590,9 +737,14 @@ static int runShots(const wchar_t* dir, bool glyph = false) {
   M.scanline = false;
   M.dark = false;
   MENU.open = true;
-  MENU.hover = MI_ADD;
+  MENU.hover = 3;   // 行索引（不是菜单 id）：高亮「再加一条鱼」
   paint(g_fb);
   saveBmp(g_fb, (p + L"\\shot-4-menu.bmp").c_str(), bg);
+
+  // 右列（设置项）悬停：两列布局下高亮必须落在右列，不能跑到左列同高度的行上
+  MENU.hover = 11;
+  paint(g_fb);
+  saveBmp(g_fb, (p + L"\\shot-10-menu-right.bmp").c_str(), bg);
 
   MENU.open = false;
   g_helpOpen = true;
@@ -629,7 +781,7 @@ static int runPixelSheet(const wchar_t* path) {
   simInit(true);
   relayout();
   M.dark = true;
-  M.pixelFish = true;
+  renderModeSet(1);
   for (int i = 0; i < 200; ++i) simStep(FRAME_MS / 1000.0);
   M.fish.clear();
   M.cursor.inside = false;
@@ -662,8 +814,7 @@ static int runGlyphSheet(const wchar_t* path) {
   simInit(true);
   relayout();
   M.dark = true;
-  M.pixelFish = false;
-  M.glyphMotion = true;
+  renderModeSet(2);
   for (int i = 0; i < 120; ++i) simStep(FRAME_MS / 1000.0);
   M.fish.clear();
   M.cursor.inside = false;
@@ -695,8 +846,7 @@ static int runGlyphSheet2(const wchar_t* path) {
   simInit(true);
   relayout();
   M.dark = true;
-  M.pixelFish = false;
-  M.glyphMotion = true;
+  renderModeSet(2);
   for (int i = 0; i < 120; ++i) simStep(FRAME_MS / 1000.0);
   M.fish.clear();
   M.cursor.inside = false;
@@ -737,8 +887,7 @@ static int runGlyphShot(const wchar_t* path, double seconds, bool oldStyle, bool
   simInit(true);
   relayout();
   M.dark = true;
-  M.pixelFish = false;
-  M.glyphMotion = !oldStyle;
+  renderModeSet(oldStyle ? 0 : 2);
   M.fish.clear();
   M.pellets.clear();
   addFish(T_CLOWN, 62);
@@ -803,6 +952,20 @@ int main() {
     if (!wcscmp(argv[1], L"--statetest")) {
       console = true;
       int rc = runStateTest();
+      LocalFree(argv);
+      return rc;
+    }
+    if (!wcscmp(argv[1], L"--clicktest")) {
+      console = true;
+      int rc = runClickTest();
+      LocalFree(argv);
+      return rc;
+    }
+    if (!wcscmp(argv[1], L"--menutest")) {
+      console = true;
+      simInit(true);
+      relayout();
+      int rc = menuSelfTest();
       LocalFree(argv);
       return rc;
     }

@@ -61,8 +61,8 @@ static const wchar_t* valueOf(int id) {
   switch (id) {
     case MI_THEME: return M.dark ? L"深色" : L"透明";
     case MI_SCANLINE: return M.scanline ? L"开" : L"关";
-    case MI_PIXELFISH: return M.pixelFish ? L"像素" : L"字符";
-    case MI_GLYPHMOTION: return M.glyphMotion ? L"开" : L"关";
+    case MI_PIXELFISH: return renderModeGet() == 1 ? L"开" : L"关";
+    case MI_GLYPHMOTION: return renderModeGet() == 2 ? L"开" : L"关";
     case MI_TOP: return M.alwaysOnTop ? L"开" : L"关";
     default: return L"";
   }
@@ -156,6 +156,9 @@ int menuHit(double px, double py, int* subOut) {
   buildRows(rows, p);
   for (int i = 0; i < (int)rows.size(); ++i) {
     const Row& r = rows[i];
+    // 两列布局时同一个 y 上左右各有一行。必须先按列排除，否则点右列会命中左列
+    // 同高度的行 —— 设置项全在右列，等于整列点不到（点「退出」还会改窗口尺寸）。
+    if (px < r.r.x || px >= r.r.x + r.r.w) continue;
     if (py < r.r.y || py >= r.r.y + r.r.h) continue;
     if (r.kind == R_SEP) { MENU.hover = -1; MENU.hoverSub = -1; return -1; }
     MENU.hover = i;
@@ -171,8 +174,9 @@ int menuHit(double px, double py, int* subOut) {
           return r.id;
         }
       }
+      // 落在「尺寸」两个字上：算命中这一行，但没选具体档位
       MENU.hoverSub = -1;
-      return -1;
+      return r.id;
     }
     MENU.hoverSub = -1;
     return r.id;
@@ -183,7 +187,7 @@ int menuHit(double px, double py, int* subOut) {
 }
 
 void menuSetSize(int idx) {
-  idx = std::max(0, std::min(2, idx));
+  if (idx < 0 || idx > 2) return;   // 没点中圆点就什么都别做
   if (idx == M.sizeIdx) return;
   M.sizeIdx = idx;
   g_wantRelayout = true;
@@ -203,8 +207,10 @@ void menuInvoke(int id) {
     case MI_PLANTS: seedPlants(); seedDust(); break;
     case MI_THEME: M.dark = !M.dark; break;
     case MI_SCANLINE: M.scanline = !M.scanline; break;
-    case MI_PIXELFISH: M.pixelFish = !M.pixelFish; break;
-    case MI_GLYPHMOTION: M.glyphMotion = !M.glyphMotion; break;
+    // 三种画法互斥：网格字符 / 像素鱼 / 符号动态。打开一个，另一个自动关。
+    // （两个都开时 paint() 里像素鱼优先，符号动态那一项就成了「点了没反应」）
+    case MI_PIXELFISH: renderModeSet(renderModeGet() == 1 ? 0 : 1); break;
+    case MI_GLYPHMOTION: renderModeSet(renderModeGet() == 2 ? 0 : 2); break;
     case MI_TOP: M.alwaysOnTop = !M.alwaysOnTop; break;
     case MI_HELP: g_helpOpen = true; break;
     case MI_QUIT: g_wantQuit = true; break;
@@ -355,4 +361,120 @@ void drawOverlay(FrameBuffer& fb) {
   if (MENU.open) drawMenu(fb);
   if (g_helpOpen) drawHelp(fb);
   if (g_statusOpen) drawStatus(fb);
+}
+
+// 按下点是否落在菜单面板里。用来区分「点菜单」和「拖窗口」——
+// 在菜单上按下时手一抖超过拖拽阈值，整块面板会跟着窗口跑，点击也吃掉了。
+bool menuHitPanel(double px, double py) {
+  if (!MENU.open) return false;
+  Rect p = panelRect(menuWidth(), menuHeight());
+  return px >= p.x && py >= p.y && px < p.x + p.w && py < p.y + p.h;
+}
+
+// 测试用：给出某个菜单项所在行的中心点（客户端像素）。找不到返回 false。
+bool menuRowCenter(int id, double* cx, double* cy) {
+  Rect p = panelRect(menuWidth(), menuHeight());
+  std::vector<Row> rows;
+  buildRows(rows, p);
+  for (const Row& r : rows) {
+    if (r.kind == R_SEP || r.id != id) continue;
+    if (cx) *cx = r.r.x + r.r.w / 2.0;
+    if (cy) *cy = r.r.y + r.r.h / 2.0;
+    return true;
+  }
+  return false;
+}
+
+// 测试用：尺寸行第 k 个圆点的中心
+bool menuDotCenter(int k, double* cx, double* cy) {
+  Rect p = panelRect(menuWidth(), menuHeight());
+  std::vector<Row> rows;
+  buildRows(rows, p);
+  for (const Row& r : rows) {
+    if (r.kind != R_INLINE) continue;
+    int base = r.r.x + r.r.w - PAD - (3 * DOT + 2 * DOT_GAP);
+    int dy = r.r.y + (ROW_H - DOT) / 2;
+    if (cx) *cx = base + dotX(k) + DOT / 2.0;
+    if (cy) *cy = dy + DOT / 2.0;
+    return true;
+  }
+  return false;
+}
+
+// ---------------------------------------------------------------- 几何自检
+// 把每一行的中心点（以及左右边缘）喂回 menuHit，看命中的是不是它自己。
+// 菜单放不下时会拆成两列，两列在同一 y 上各有一行 —— 这是最容易出错的地方，
+// 也是「点设置没反应 / 点退出却缩小了窗口」的根源。
+int menuSelfTest() {
+  int pass = 0, fail = 0;
+  auto check = [&](bool ok, const char* what, const char* detail) {
+    if (ok) { pass++; printf("  ok   %s\n", what); return 0; }
+    fail++;
+    printf("  FAIL %s  [%s]\n", what, detail);
+    return 0;
+  };
+
+  const wchar_t* names[3] = {L"small", L"medium", L"large"};
+  int savedSize = M.sizeIdx;
+  for (int sz = 0; sz < 3; ++sz) {
+    L = layoutFor(names[sz]);
+    M.sizeIdx = sz;
+    MENU.open = true;
+    MENU.hover = -1;
+    MENU.hoverSub = -1;
+    Geom g = geom();
+    Rect p = panelRect(menuWidth(), menuHeight());
+    std::vector<Row> rows;
+    buildRows(rows, p);
+    printf("\n[%ls] 画布 %dx%d  面板 %d,%d %dx%d  %s\n", names[sz], L.width, L.height,
+           p.x, p.y, p.w, p.h, g.split > 0 ? "两列" : "单列");
+
+    char detail[256];
+    // 面板必须完整落在窗口里，否则最下面几行根本点不到
+    snprintf(detail, 256, "right=%d>W%d bottom=%d>H%d", p.x + p.w, L.width, p.y + p.h, L.height);
+    check(p.x >= 0 && p.y >= 0 && p.x + p.w <= L.width && p.y + p.h <= L.height,
+          "面板在窗口内", detail);
+
+    for (int i = 0; i < (int)rows.size(); ++i) {
+      const Row& r = rows[i];
+      if (r.kind == R_SEP) continue;
+      int cy = r.r.y + r.r.h / 2;
+      if (r.kind == R_INLINE) {
+        // 三个圆点各点一次，期望命中 MI_SIZE 且 sub=k
+        int base = r.r.x + r.r.w - PAD - (3 * DOT + 2 * DOT_GAP);
+        int dy = r.r.y + (ROW_H - DOT) / 2;
+        for (int k = 0; k < 3; ++k) {
+          int sub = -1;
+          int id = menuHit(base + dotX(k) + DOT / 2.0, dy + DOT / 2.0, &sub);
+          snprintf(detail, 256, "row%d dot%d -> id=%d sub=%d", i, k, id, sub);
+          check(id == MI_SIZE && sub == k, "尺寸行圆点命中", detail);
+        }
+        // 行左侧的标签区不算选项
+        int sub = -1;
+        int id = menuHit(r.r.x + 2, cy, &sub);
+        snprintf(detail, 256, "row%d label -> id=%d sub=%d", i, id, sub);
+        check(id == MI_SIZE && sub < 0, "尺寸行标签不触发选项", detail);
+        continue;
+      }
+      for (int pass2 = 0; pass2 < 3; ++pass2) {
+        double x = pass2 == 0 ? r.r.x + 2 : (pass2 == 1 ? r.r.x + r.r.w / 2.0 : r.r.x + r.r.w - 2);
+        int sub = -1;
+        int id = menuHit(x, cy, &sub);
+        snprintf(detail, 256, "row%d (x=%.0f) -> id=%d expect %d", i, x, id, r.id);
+        check(id == r.id, pass2 == 1 ? "行中心命中" : "行内左右边缘命中", detail);
+      }
+    }
+
+    // 面板外一律不命中
+    int sub = -1;
+    int id = menuHit(p.x - 6, p.y + 4, &sub);
+    snprintf(detail, 256, "id=%d", id);
+    check(id == -1, "面板外不命中", detail);
+  }
+
+  M.sizeIdx = savedSize;
+  L = layoutFor(savedSize == 0 ? L"small" : savedSize == 2 ? L"large" : L"medium");
+  MENU.open = false;
+  printf("\n菜单几何: %d 通过, %d 失败\n", pass, fail);
+  return fail ? 1 : 0;
 }
