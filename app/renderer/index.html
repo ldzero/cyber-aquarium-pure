@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src data:"
+    />
+    <title>赛博鱼缸</title>
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <div id="theme-backdrop" aria-hidden="true"></div>
+    <canvas id="tank"></canvas>
+    <div id="effect-layer" aria-hidden="true"></div>
+    <div id="fish-tag" hidden></div>
+    <div id="menu" role="menu" hidden></div>
+    <script src="fish-data.js"></script>
+<script src="app.js"></script>
+  </body>
+</html>

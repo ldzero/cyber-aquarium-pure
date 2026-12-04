@@ -1,0 +1,509 @@
+:root {
+  color-scheme: dark;
+  --cy: #6ef9ff;
+  --cy-dim: #1f8f8a;
+  --ink: #020609;
+  --menu-bg: linear-gradient(180deg, rgba(6, 22, 26, 0.68), rgba(3, 12, 16, 0.56));
+  --menu-border: rgba(110, 249, 255, 0.34);
+  --menu-text: #c9fbf6;
+  --menu-accent: #6ef9ff;
+  --menu-hover: rgba(110, 249, 255, 0.14);
+  --tag-border: rgba(8, 82, 86, 0.22);
+  --tag-shadow: 0 1px 2px rgba(255, 255, 255, 0.85);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: transparent;
+  -webkit-user-select: none;
+  user-select: none;
+  cursor: default;
+  font-family: Consolas, "Cascadia Mono", "Courier New", monospace;
+}
+
+/* 主题底色和效果层都按鱼缸边框裁成圆角，避免矩形底色露在外面 */
+#theme-backdrop {
+  position: fixed;
+  z-index: 0;
+  pointer-events: none;
+  background: transparent;
+  overflow: hidden;
+}
+
+#effect-layer {
+  position: fixed;
+  z-index: 2;
+  display: none;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+body[data-effects~='scanline'] #effect-layer {
+  display: block;
+}
+
+body[data-tone='dark'] {
+  --tag-border: rgba(110, 249, 255, 0.22);
+  --tag-shadow: 0 1px 2px rgba(0, 0, 0, 0.85);
+}
+
+/* 扫描线是独立效果：不绑定主题底色 */
+body[data-effects~='scanline'] #tank {
+  filter:
+    drop-shadow(0.65px 0 0 rgba(255, 35, 105, 0.32))
+    drop-shadow(-0.65px 0 0 rgba(35, 225, 255, 0.32))
+    drop-shadow(0 0 5px rgba(110, 249, 255, 0.58))
+    drop-shadow(0 0 14px rgba(60, 200, 255, 0.2));
+}
+
+#effect-layer::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background:
+    radial-gradient(ellipse at center, transparent 52%, rgba(0, 0, 0, 0.58) 100%),
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.92' numOctaves='2'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='.3'/%3E%3C/svg%3E"),
+    repeating-linear-gradient(
+      0deg,
+      rgba(255, 255, 255, 0.028) 0,
+      rgba(255, 255, 255, 0.028) 1px,
+      rgba(0, 0, 0, 0.16) 1px,
+      rgba(0, 0, 0, 0.16) 3px
+    ),
+    repeating-linear-gradient(
+      90deg,
+      rgba(255, 35, 105, 0.026) 0,
+      rgba(255, 35, 105, 0.026) 1px,
+      rgba(35, 225, 255, 0.026) 1px,
+      rgba(35, 225, 255, 0.026) 2px,
+      rgba(180, 255, 120, 0.018) 2px,
+      rgba(180, 255, 120, 0.018) 3px
+    );
+  opacity: 0.52;
+  animation: aq-crt-flicker 0.22s steps(2, end) infinite;
+}
+
+#effect-layer::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: -12%;
+  height: 22%;
+  pointer-events: none;
+  background: linear-gradient(
+    180deg,
+    transparent,
+    rgba(185, 255, 255, 0.045) 35%,
+    rgba(120, 245, 255, 0.08) 50%,
+    rgba(120, 245, 255, 0.02) 68%,
+    transparent
+  );
+  mix-blend-mode: screen;
+  animation: aq-scan-sweep 7.5s linear infinite;
+}
+
+@keyframes aq-scan-sweep {
+  to {
+    transform: translateY(540%);
+  }
+}
+
+@keyframes aq-crt-flicker {
+  0%,
+  100% {
+    opacity: 0.5;
+  }
+  50% {
+    opacity: 0.54;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  body[data-effects~='scanline']::before,
+  body[data-effects~='scanline']::after {
+    animation: none;
+  }
+  body[data-effects~='scanline']::after {
+    top: 42%;
+  }
+}
+
+#tank {
+  position: relative;
+  z-index: 1;
+  display: block;
+  width: 100%;
+  height: 100%;
+  /* 单层高斯：两层全画布 drop-shadow 会把帧率拖下来 */
+  filter: drop-shadow(0 0 3px rgba(110, 249, 255, 0.55));
+}
+
+#menu {
+  position: fixed;
+  z-index: 30;
+  min-width: 124px;
+  padding: 4px;
+  border-radius: 10px;
+  background-image: var(--menu-bg);
+  border: 1px solid var(--menu-border);
+  box-shadow:
+    0 10px 26px rgba(0, 0, 0, 0.55),
+    0 0 18px rgba(40, 210, 255, 0.12),
+    inset 0 0 0 1px rgba(0, 0, 0, 0.5);
+  backdrop-filter: blur(2px);
+  color: var(--menu-text);
+  font-size: 11px;
+  line-height: 1;
+  transform-origin: top left;
+  animation: aq-pop 0.105s ease-out;
+}
+
+body[data-effects~='scanline'] #menu {
+  background-image:
+    repeating-linear-gradient(
+      0deg,
+      rgba(0, 0, 0, 0.15) 0,
+      rgba(0, 0, 0, 0.15) 1px,
+      transparent 1px,
+      transparent 3px
+    ),
+    var(--menu-bg);
+}
+
+#menu[hidden] {
+  display: none;
+}
+
+#fish-tag {
+  position: fixed;
+  z-index: 20;
+  pointer-events: none;
+  padding: 2px 6px;
+  border-radius: 6px;
+  border: 1px solid var(--tag-border);
+  background: transparent;
+  box-shadow: none;
+  color: #0b6b64;
+  font-size: 10px;
+  line-height: 1.15;
+  white-space: nowrap;
+  text-shadow: var(--tag-shadow);
+  transform: translate(-50%, -100%);
+  backdrop-filter: blur(4px);
+}
+
+body[data-tone='dark'] #fish-tag {
+  border-color: var(--tag-border);
+  background: transparent;
+  box-shadow: none;
+  color: #9ffcff;
+  text-shadow: var(--tag-shadow);
+}
+
+#fish-tag[hidden] {
+  display: none;
+}
+
+@media (max-width: 380px) {
+  #fish-tag {
+    font-size: 9px;
+    padding: 2px 5px;
+  }
+}
+
+@media (min-width: 480px) {
+  #fish-tag {
+    font-size: 12px;
+    padding: 3px 8px;
+  }
+}
+
+@keyframes aq-pop {
+  from {
+    opacity: 0;
+    transform: scale(0.94) translateY(-3px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+#menu button {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  width: 100%;
+  height: 21px;
+  padding: 0 7px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  letter-spacing: 0.02em;
+  text-align: left;
+  cursor: pointer;
+}
+
+#menu button:hover {
+  background: var(--menu-hover);
+  color: var(--menu-text);
+}
+
+#menu button .tick {
+  color: var(--menu-accent);
+  opacity: 0;
+  font-size: 10px;
+}
+
+#menu button.is-on .tick {
+  opacity: 1;
+}
+
+#menu button.is-danger:hover {
+  background: rgba(255, 96, 110, 0.18);
+  color: #ffd7db;
+}
+
+#menu hr {
+  height: 1px;
+  margin: 4px 6px;
+  border: 0;
+  background: linear-gradient(90deg, transparent, rgba(110, 249, 255, 0.28), transparent);
+}
+
+/* 菜单里"尺寸"那一排：左标题 + 三个单选圆点 */
+#menu .menu-row {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 2px 8px 4px;
+}
+
+#menu .menu-row-opts {
+  display: flex;
+  gap: 4px;
+}
+
+#menu .menu-row-head {
+  color: #6fa9ad;
+  font-size: 10px;
+  letter-spacing: 0.06em;
+}
+
+#menu button.dot {
+  width: auto;
+  height: 19px;
+  white-space: nowrap;
+  padding: 0 6px 0 5px;
+  gap: 5px;
+  color: #7fb6bb;
+  border-radius: 6px;
+}
+
+#menu button.dot::before {
+  content: '○';
+  font-size: 9px;
+  color: #4f8a8f;
+}
+
+#menu button.dot.is-on {
+  background: var(--menu-hover);
+  color: var(--menu-text);
+}
+
+#menu button.dot.is-on::before {
+  content: '●';
+  color: var(--menu-accent);
+}
+
+#menu button:disabled {
+  opacity: 0.34;
+  cursor: default;
+}
+
+#menu button:disabled:hover {
+  background: transparent;
+  color: inherit;
+}
+/* 小尺寸窗口里菜单可能比鱼缸还高：允许内部滚动，并收紧行高 */
+#menu {
+  max-height: calc(100vh - 8px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+#menu::-webkit-scrollbar {
+  width: 5px;
+}
+
+#menu::-webkit-scrollbar-thumb {
+  background: rgba(110, 249, 255, 0.28);
+  border-radius: 3px;
+}
+
+#menu .menu-back {
+  justify-content: flex-start;
+  gap: 4px;
+  width: 100%;
+  margin-bottom: 8px;
+  color: var(--menu-accent);
+}
+
+#menu.fish-status-page {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+#menu.fish-status-page .menu-back,
+#menu.fish-status-page .fish-status-head {
+  flex: none;
+}
+
+#menu .fish-status-list {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-rows: repeat(8, minmax(0, 1fr));
+  align-content: stretch;
+  overflow: hidden;
+}
+
+#menu .fish-status-head,
+#menu .fish-status-row {
+  display: grid;
+  grid-template-columns: 24px minmax(0, 1fr) 36px;
+  align-items: center;
+  justify-items: center;
+  text-align: center;
+  column-gap: 8px;
+  padding: 4px 6px;
+}
+
+#menu .fish-status-head {
+  padding-top: 2px;
+  padding-bottom: 5px;
+  color: #5f9e9b;
+  font-size: 10px;
+  letter-spacing: 0.04em;
+}
+
+#menu .fish-status-row {
+  min-height: 0;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+#menu .fish-status-row:hover {
+  background: rgba(110, 249, 255, 0.07);
+}
+
+#menu .fish-status-id {
+  color: #77b9b7;
+  font-variant-numeric: tabular-nums;
+}
+
+#menu .fish-status-look {
+  min-width: 0;
+  text-align: center;
+  white-space: nowrap;
+  letter-spacing: 0.02em;
+}
+
+#menu .fish-status-sat {
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+@media (max-height: 330px) {
+  #menu {
+    font-size: 10px;
+  }
+  #menu button {
+    height: 17px;
+  }
+  #menu hr {
+    margin: 2px 6px;
+  }
+  #menu .menu-row {
+    padding: 1px 6px 2px;
+  }
+  #menu button.dot {
+    height: 16px;
+  }
+}
+/* 主题子菜单：与鱼状态页共用导航栈 */
+#menu.theme-page {
+  display: flex;
+  flex-direction: column;
+}
+
+#menu.theme-page .menu-back {
+  flex: none;
+}
+
+#menu .theme-list {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 2px;
+  min-height: 0;
+}
+
+#menu .theme-section {
+  margin: 5px 6px 2px;
+  color: var(--menu-accent);
+  font-size: 9px;
+  letter-spacing: 0.08em;
+  opacity: 0.8;
+}
+
+#menu button.theme-choice {
+  justify-content: flex-start;
+  width: 100%;
+  height: 26px;
+  padding: 0 8px;
+  gap: 6px;
+  color: var(--menu-text);
+}
+
+#menu button.theme-choice::before {
+  content: '○';
+  font-size: 9px;
+  color: var(--menu-border);
+}
+
+#menu button.theme-choice.is-on {
+  background: var(--menu-hover);
+  color: var(--menu-text);
+}
+
+#menu button.theme-choice.is-on::before {
+  content: '●';
+  color: var(--menu-accent);
+}
+
+#menu button.theme-pack {
+  flex: none;
+  width: 100%;
+  justify-content: flex-start;
+  margin-top: 4px;
+  padding: 0 8px;
+  border-top: 1px solid var(--menu-border);
+  color: var(--menu-accent);
+}
