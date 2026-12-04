@@ -127,6 +127,23 @@ struct Fish {
   double effortT = 0;
   double tailPhase = 0;       // 摆尾相位
   double wag = 0.18;          // 身体摆幅（0 = 僵硬，WAG_MAX = 很活）
+
+  // ---- 符号鱼动态（移植自 preview/fishlab.html 的 pose/step）
+  // 这里只放「视觉状态」，不改行为：f.dir 仍然是行为层给出的目标朝向，
+  // gFace 是画面上真正朝的方向，两者不同时播一段转身压缩动画。
+  int gFace = 0;              // 0 = 还没初始化
+  double gTurnT = 0;          // 转身剩余时间
+  int gTurnTo = 0;
+  double gTurnKick = 0;       // 转身时尾巴多甩一下
+  double gMouth = 0;          // 张口 0~1
+  double gBreathe = 0;        // 呼吸（体节等比鼓起）
+  double gBlink = 0;          // 眨眼
+  double gBlinkT = 2.4;
+  double gGulp = -1;          // 吞咽包块沿身体下滑的位置（u），-1 = 没有
+  double gChew = 0;           // 咀嚼（体节轻微起伏）
+  double gPuffT = 2.0;        // 下一口泡泡的倒计时
+  double gPuffTmr = 0;        // 本口已吐时长
+  int gPuffN = 0, gPuffDone = 0;
 };
 
 enum CrabMode { C_SLEEP = 0, C_WANDER, C_CHASE, C_FLEE, C_DODGE };
@@ -169,6 +186,9 @@ struct Model {
   bool scanline = false;
   // 鱼的表示方式：true = 像素扫掠（连续脊椎，可蜿蜒）；false = 字形拼接（原版）
   bool pixelFish = true;
+  // 字形拼接时是否启用「逐字位移/旋转/等比缩放」的动态（移植自 fishlab）。
+  // 关掉就退回原来整串钉在字符网格上的画法，方便 A/B 对比。
+  bool glyphMotion = true;
   // 生物
   std::vector<Fish> fish;
   Crab crab;
@@ -220,6 +240,7 @@ double lowestSat();
 
 // 模拟
 void simInit(bool fresh);
+void simSeed(unsigned s);   // 固定随机种子（截图/回放用）
 void simStep(double dt);
 void addFish(int temperOrMinus1, double satiety);
 void spawnPellet(double x, double y);
@@ -256,6 +277,9 @@ extern int winX, winY;
 // ---------------------------------------------------------------- 位图字库
 struct Glyph {
   int w = 0, h = 0, adv = 0;
+  // 墨迹外框（相对位图左上角）。符号鱼要按「墨迹高度」做等比拟合，
+  // 所以烘焙时顺手算好，绘制时不再逐帧扫掩码。
+  int ix = 0, iy = 0, iw = 0, ih = 0;
   std::vector<uint8_t> a; // w*h 覆盖度 0~255
 };
 
@@ -304,12 +328,24 @@ int textWidth(const std::u32string& s, Atlas& at);
 void paint(FrameBuffer& fb);
 void drawPixelFish(FrameBuffer& fb, const Fish& f);
 void drawPixelFishGlow(FrameBuffer& fb);
+// 符号鱼（字形 + 逐字变换）：动作算法与像素鱼共用同一份 Fish 状态
+void glyphFishStep(Fish& f, double dt);
+void drawGlyphFish(FrameBuffer& fb, const Fish& f);
+void drawGlyphFishGlow(FrameBuffer& fb);
+void glyphFishDump(const Fish& f);   // 调试：打印每个字符的位姿
+u32 fishCharColor(const Fish& f, int i);
 bool saveBmp(const FrameBuffer& fb, const wchar_t* path, u32 bg);
+
+// ---------------------------------------------------------------- 掩码仿射绘制
+// 把 8bpp 覆盖度掩码按「等比缩放 + 旋转 + 平移」画进帧缓冲。
+// (mcx,mcy) 是掩码里要钉到 (cx,cy) 的那个点；符号鱼用它把「墨迹中心」对准脊椎。
+void fbMaskXform(FrameBuffer& fb, const uint8_t* a, int w, int h, double mcx, double mcy,
+                 double cx, double cy, double rot, double s, u32 color, double alpha, bool add);
 
 // ---------------------------------------------------------------- 菜单与覆盖层
 enum MenuId {
   MI_STATUS = 0, MI_FEED, MI_ADD, MI_REMOVE, MI_FRESH, MI_PLANTS,
-  MI_SIZE, MI_THEME, MI_SCANLINE, MI_PIXELFISH, MI_TOP, MI_HELP, MI_QUIT, MI_COUNT
+  MI_SIZE, MI_THEME, MI_SCANLINE, MI_PIXELFISH, MI_GLYPHMOTION, MI_TOP, MI_HELP, MI_QUIT, MI_COUNT
 };
 struct MenuState {
   bool open = false;

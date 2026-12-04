@@ -1,0 +1,356 @@
+// 符号鱼：把 preview/fishlab.html 里那套「逐字位移 + 旋转 + 等比缩放」的动作算法
+// 搬到原生端。和像素鱼一样，它只换身体的画法，行为状态（f.x/f.y/f.dir/f.wag…）
+// 还是 sim.cpp 那一份，所以切换开关不会改变鱼的行为。
+//
+// 七条要点（都是 preview 里踩过坑才定下来的）：
+//   1. 每个字符只做**等比**缩放。没有 sx/sy —— 一旦分轴缩放，'°' 和 '4' 就会被拉成招牌。
+//   2. 摆幅沿体轴按 pow(u, 1.38) 增长：1.7 只有尾鳍动，1.0 全身平移，1.38 才像鱼。
+//   3. 位置沿**弧长**累积（每段按切线取 cos），不是等距排点。等距排的话身体一弯
+//      弦长变短，体节之间会时裂时合，读起来就是「散架」。
+//   4. 每个字符的旋转角 = 脊椎切线角 × 角色权重（头 0.25、体节 0.9、尾 1.0）。
+//   5. 朝右 = 逐字换反向字符 + 位置镜像 + 旋转取反。不要用负缩放翻字形。
+//   6. 转身做成横向透视压缩 k=|cos(π·phase)|，压到 0 那一帧换朝向。
+//   7. 气泡出口锚在「嘴尖」（头字符墨迹外缘），不是鱼心。
+#include "aq.h"
+
+namespace {
+
+constexpr double kPi = 3.14159265358979323846;
+
+enum GRole { GR_HEAD = 0, GR_EYE, GR_RIB, GR_FILL, GR_TAILA, GR_TAILB };
+
+// 每个角色的目标墨迹高度（×格高）。只定高度，宽度由字形自身比例决定。
+const double TGT[6] = {0.62, 0.20, 0.85, 0.45, 0.50, 0.55};
+// 旋转权重：头几乎不转（不然鱼头会甩），体节跟切线走，尾鳍最灵
+const double ROTW[6] = {0.25, 0.45, 0.90, 0.95, 0.65, 0.65};
+
+constexpr double WAVE_P = 1.38;   // 摆幅沿体轴的幂次
+constexpr double WAVE_K = 4.0;    // 相位沿体轴的滞后量（一个体长里几个波）
+constexpr double PITCH_K = 0.92;  // 字距（×格宽）：略小于一格，体节才连成一条鱼
+constexpr double AMP_K = 0.32;    // 摆幅（×格高）
+constexpr double TURN_T = 0.50;   // 转身时长
+
+// 镜像字符表：朝右的鱼身字符串，朝左时逐位换成反向字符
+char32_t mirrorCh(char32_t c) {
+  switch (c) {
+    case U'<': return U'>';
+    case U'>': return U'<';
+    case U'(': return U')';
+    case U')': return U'(';
+    case U'/': return U'\\';
+    case U'\\': return U'/';
+    case U'[': return U']';
+    case U']': return U'[';
+    default: return c;
+  }
+}
+
+struct View { int face; double k; };
+
+// 转身：横向透视压缩。k 从 1 压到 0 再回到 1，在压到 0 的那一帧换朝向，
+// 等于鱼原地拧了个身、正面朝镜头被压成一条线，接缝看不见。
+View viewOf(const Fish& f) {
+  int face = f.gFace ? f.gFace : (f.dir >= 0 ? 1 : -1);
+  if (!(f.gTurnT > 0)) return {face, 1.0};
+  double ph = 1.0 - f.gTurnT / TURN_T;
+  double c = std::cos(kPi * clampd(ph, 0, 1));
+  return {c >= 0 ? face : (f.gTurnTo ? f.gTurnTo : f.dir), std::fabs(c)};
+}
+
+struct Pose {
+  char32_t ch = 0;
+  int role = GR_FILL;
+  int bodyIdx = 0;   // f.body 的下标（取色用）
+  double x = 0, y = 0, rot = 0, s = 1, u = 0;
+};
+
+struct Geo {
+  double cellW = 7, cellH = 13;
+  double pitch = 6, len = 0;    // len = 头到尾的横向跨度（像素）
+  double cx = 0, cy = 0;        // 鱼心
+  int n = 0;
+  int face = 1;
+  double vk = 1;                // 转身压缩系数
+};
+
+Geo geoOf(const Fish& f) {
+  Geo g;
+  g.cellW = L.cellW;
+  g.cellH = L.cellH;
+  g.n = std::max(1, std::min(12, f.len));
+  g.pitch = g.cellW * PITCH_K;
+  g.len = g.pitch * std::max(0, g.n - 1);
+  // 鱼心：不用鱼头做锚点 —— 一掉头整条身体就甩到画布外面去了
+  g.cx = L.pad + (f.x + g.n * 0.5) * g.cellW;
+  g.cy = L.pad + (f.y + 0.5) * g.cellH;
+  View v = viewOf(f);
+  g.face = v.face >= 0 ? 1 : -1;
+  g.vk = v.k;
+  return g;
+}
+
+int roleOf(int k, int n, char32_t ch) {
+  if (k == 0) return GR_HEAD;
+  if (k == 1 && n >= 3) return GR_EYE;
+  if (k == n - 2) return GR_TAILA;
+  if (k == n - 1) return GR_TAILB;
+  return (ch == U')' || ch == U'(') ? GR_RIB : GR_FILL;
+}
+
+// 吞咽包块：一个沿身体下滑的高斯鼓包（s 上放大），是「吃」这个动作的读点
+double gulpBump(const Fish& f, double u) {
+  if (f.gGulp < 0) return 0;
+  double d = (u - f.gGulp) / 0.16;
+  return 0.42 * std::exp(-d * d);
+}
+
+// 摆尾压低：进食和吐泡泡时口部位置要稳，否则「咬」的形变被摆尾相位盖过去
+double wagDamp(const Fish& f) {
+  if (f.gPuffN > 0) return 0.55;
+  if (f.gGulp >= 0 || f.gChew > 0.004) return 0.45;
+  return 1.0;
+}
+
+// 把头到尾的摆动算成每个字符的位姿。返回个数。
+int buildPoses(const Fish& f, Pose* out) {
+  Geo g = geoOf(f);
+  const int n = g.n;
+  const double span = std::max(1, n - 1);
+  const double A = g.cellH * AMP_K * wagDamp(f);
+  const double ph = f.tailPhase;
+
+  auto waveAt = [&](double u) {
+    return A * std::pow(u, WAVE_P) * std::sin(ph - WAVE_K * u);
+  };
+  auto slopeAt = [&](double u) {
+    double p = std::pow(std::max(0.0, u), WAVE_P - 1.0);
+    double q = std::pow(std::max(0.0, u), WAVE_P);
+    return A * (WAVE_P * p * std::sin(ph - WAVE_K * u) - q * WAVE_K * std::cos(ph - WAVE_K * u));
+  };
+
+  // 弧长累积：x 方向推进量按当段切线取 cos
+  double arc[12] = {0};
+  for (int k = 1; k < n; ++k) {
+    double uMid = (k - 0.5) / span;
+    arc[k] = arc[k - 1] + g.pitch * std::cos(std::atan2(slopeAt(uMid), g.len));
+  }
+
+  Atlas* at = atlasFor(L.cellW, L.cellH);
+  int cnt = 0;
+  for (int k = 0; k < n; ++k) {
+    double u = k / span;
+    int bodyIdx = n - 1 - k;                       // body[] 是「尾 → 头」
+    char32_t raw = f.body[bodyIdx];
+    char32_t ch = g.face < 0 ? mirrorCh(raw) : raw;
+    // 角色按**原始**字符判定：镜像之后 ')' 变 '('，用镜像后的字符会把肋骨认成填充
+    int role = roleOf(k, n, raw);
+
+    const Glyph* gl = at->get(ch);
+    double inkH = gl ? std::max(1, gl->ih) : 1;
+
+    // 头在 -L/2、尾在 +L/2；g.vk 负责转身时的横向压缩
+    double x = g.cx - g.face * (arc[k] - g.len * 0.5) * g.vk;
+    double y = g.cy + waveAt(u);
+    double base = clampd(std::atan2(slopeAt(u), std::max(1.0, g.len)), -0.55, 0.55);
+    double rot = -g.face * base * ROTW[role];
+
+    // 等比基准：先把该角色的墨迹高度拟合到 TGT，再让体节从前往后收细
+    double s = (TGT[role] * g.cellH) / inkH;
+    if (role == GR_RIB) s *= 1.00 - 0.22 * u;
+    else if (role == GR_FILL) s *= 1.00 - 0.18 * u;
+
+    double m = f.gMouth;
+    if (role == GR_HEAD) {
+      // 张口 = 整颗头等比涨大 + 下颌下坠（不拉伸，比例不变）
+      s *= 1 + 0.22 * m;
+      rot += g.face * 0.14 * m;
+      x -= g.face * g.cellH * 0.38 * m;
+      y += g.cellH * 0.10 * m;
+    } else if (role == GR_EYE) {
+      // 眨眼 = 整颗眼等比缩到几乎看不见
+      s *= 1 - 0.86 * f.gBlink;
+      y -= g.cellH * 0.02;
+      rot += -g.face * 0.10 * std::sin(f.tailPhase * 0.7);
+    } else if (role == GR_TAILA || role == GR_TAILB) {
+      double lag = std::sin(ph - WAVE_K * 1.15 + 0.9);
+      // 转身时尾巴多甩一下，把「掉头」这件事讲清楚
+      rot += -g.face * (role == GR_TAILB ? 0.22 : 0.16) * lag * (1 + 1.5 * f.gTurnKick);
+      s *= 1 + 0.10 * lag;
+    } else {
+      // 体节：呼吸鼓起 + 吞咽包块 + 咀嚼
+      s *= 1 + f.gBreathe * 1.6 + gulpBump(f, u) + f.gChew;
+    }
+
+    Pose& p = out[cnt++];
+    p.ch = ch;
+    p.role = role;
+    p.bodyIdx = bodyIdx;
+    p.x = x;
+    p.y = y;
+    p.rot = rot;
+    p.s = s;
+    p.u = u;
+  }
+  return cnt;
+}
+
+// 绘制顺序：尾 → 体 → 头 → 眼（重叠时头压体、眼压头）
+void drawOrder(const Pose* ps, int n, int* order) {
+  int m = 0;
+  for (int k = n - 1; k >= 1; --k)
+    if (ps[k].role == GR_TAILA || ps[k].role == GR_TAILB) order[m++] = k; // 尾鳍：从尾尖往里画
+  for (int k = 0; k < n; ++k)
+    if (ps[k].role == GR_RIB || ps[k].role == GR_FILL) order[m++] = k;   // 体节
+  for (int k = 0; k < n; ++k)
+    if (ps[k].role == GR_HEAD) order[m++] = k;                            // 头压体
+  for (int k = 0; k < n; ++k)
+    if (ps[k].role == GR_EYE) order[m++] = k;                             // 眼压头
+}
+
+void paintOne(FrameBuffer& fb, const Fish& f, const Pose& p, const Geo& g, double alpha, bool glow) {
+  Atlas* at = atlasFor(L.cellW, L.cellH);
+  const Glyph* gl = at->get(p.ch);
+  if (!gl) return;
+  // 眼睛不跟条纹走：小丑鱼第 6 条是近黑色条纹，拿它当眼就完全看不见了
+  u32 col = p.role == GR_EYE ? 0xbfe9e4 : fishCharColor(f, p.bodyIdx);
+  double ia = 0.35 + 0.65 * g.vk;   // 压得越扁越透，读成「侧身掠过去」而不是「画面崩了一下」
+  if (glow) {
+    int R = std::max(4, (int)lround(g.cellW * 1.1));
+    const Glow* gw = at->glow(p.ch, R);
+    if (!gw) return;
+    // 辉光掩码里，字形位图的 (0,0) 落在 (R,R)
+    fbMaskXform(fb, gw->a.data(), gw->w, gw->h,
+                gl->ix + R + gl->iw * 0.5, gl->iy + R + gl->ih * 0.5,
+                p.x, p.y, p.rot, p.s, col, 0.30 * ia, true);
+    return;
+  }
+  // 描边：浅色壁纸下没有它就糊成一片。和网格渲染一致——暗色掩码先压 1px。
+  // 旋转/缩放过的字形不能靠 put() 的整格偏移，所以这里单独画一遍。
+  fbMaskXform(fb, gl->a.data(), gl->w, gl->h,
+              gl->ix + gl->iw * 0.5, gl->iy + gl->ih * 0.5,
+              p.x, p.y + 1.0, p.rot, p.s, 0x02080b, 0.62 * alpha * ia, false);
+  fbMaskXform(fb, gl->a.data(), gl->w, gl->h,
+              gl->ix + gl->iw * 0.5, gl->iy + gl->ih * 0.5,
+              p.x, p.y, p.rot, p.s, col, alpha * ia, false);
+}
+
+// 嘴尖（像素坐标）：头字符墨迹的外缘。直接拿鱼心当嘴会偏一整颗头。
+void mouthPx(const Fish& f, double& mx, double& my) {
+  Geo g = geoOf(f);
+  Pose ps[12];
+  int n = buildPoses(f, ps);
+  if (!n) { mx = g.cx; my = g.cy; return; }
+  Atlas* at = atlasFor(L.cellW, L.cellH);
+  const Glyph* gl = at->get(ps[0].ch);
+  double iw = gl ? gl->iw : 1, ih = gl ? gl->ih : 1;
+  mx = ps[0].x + g.face * (iw * ps[0].s * 0.5 + 2.0);
+  my = ps[0].y + ih * ps[0].s * 0.17;
+}
+
+} // namespace
+
+// ---------------------------------------------------------------- 每帧视觉状态
+// 只改「视觉」字段，不动 f.x/f.y/f.dir —— 行为层完全不用关心这里。
+void glyphFishStep(Fish& f, double dt) {
+  if (!f.gFace) f.gFace = f.dir >= 0 ? 1 : -1;
+
+  // 朝向：行为层 f.dir 是目标，gFace 是画面上的实际朝向，两者不同就播转身
+  if (f.gTurnT > 0) {
+    f.gTurnT -= dt;
+    if (f.gTurnT <= 0) { f.gTurnT = 0; f.gFace = f.gTurnTo; }
+  } else if (f.dir != f.gFace) {
+    f.gTurnT = TURN_T;
+    f.gTurnTo = f.dir;
+    f.gTurnKick = 1;
+  }
+  f.gTurnKick = std::max(0.0, f.gTurnKick - dt * 1.9);
+
+  // 呼吸：睡着更慢更深
+  bool asleep = f.mode == F_SLEEP;
+  double rate = asleep ? 0.10 : 0.19;
+  f.gBreathe = 0.095 * std::sin(2 * kPi * rate * (M.t + f.seed)) * (asleep ? 1.4 : 0.6);
+
+  // 眨眼
+  f.gBlinkT -= dt;
+  if (f.gBlinkT <= 0) { f.gBlink = 1; f.gBlinkT = 2.6 + rnd(0, 2.6); }
+  f.gBlink = std::max(0.0, f.gBlink - dt * 7.5);
+
+  // 吞咽包块往下滑；咀嚼是尾部的小幅抖动
+  if (f.gGulp >= 0) {
+    f.gGulp += dt * 1.25;
+    if (f.gGulp > 1.15) f.gGulp = -1;
+  }
+  f.gChew = std::max(0.0, f.gChew - dt * 0.55);
+
+  // 吐泡泡：悬停 → 张口 → 连吐 1~3 个 → 闭口 → 等下一口
+  double mouthTarget;
+  if (asleep || f.scare > 0) {
+    mouthTarget = 0;
+  } else if (f.gPuffN > 0) {
+    f.gPuffTmr += dt;
+    f.gMouth = 0.70 + 0.30 * std::cos(f.gPuffTmr * 9.0);
+    if (f.gPuffDone < f.gPuffN && f.gPuffTmr > f.gPuffDone * 0.16) {
+      double mx, my;
+      mouthPx(f, mx, my);
+      spawnBubble((mx - L.pad) / L.cellW, (my - L.pad) / L.cellH);
+      f.gPuffDone++;
+    }
+    if (f.gPuffDone >= f.gPuffN && f.gPuffTmr > f.gPuffN * 0.16 + 0.12) {
+      f.gPuffN = 0;
+      f.gPuffDone = 0;
+      f.gPuffT = rnd(3.2, 7.0);
+    }
+    mouthTarget = f.gMouth;
+  } else {
+    f.gPuffT -= dt;
+    if (f.gPuffT <= 0) { f.gPuffN = 1 + rndi(0, 2); f.gPuffDone = 0; f.gPuffTmr = 0; }
+    // 平时口部随呼吸微开微合；鱼食就在嘴边时张开等咬
+    mouthTarget = 0.08 + 0.07 * std::sin(M.t * 1.4 + f.seed);
+    double mx, my;
+    mouthPx(f, mx, my);
+    double mcx = (mx - L.pad) / L.cellW, mcy = (my - L.pad) / L.cellH;
+    for (const Pellet& p : M.pellets) {
+      double d = std::hypot(p.x - mcx, p.y - mcy);
+      if (d < 4.0) mouthTarget = std::max(mouthTarget, clampd(1.0 - d / 4.0, 0, 1));
+    }
+  }
+  f.gMouth += (clampd(mouthTarget, 0, 1) - f.gMouth) * std::min(1.0, dt * 12.0);
+}
+
+void drawGlyphFish(FrameBuffer& fb, const Fish& f) {
+  Geo g = geoOf(f);
+  if (g.n < 2) return;
+  Pose ps[12];
+  int n = buildPoses(f, ps);
+  int order[12];
+  drawOrder(ps, n, order);
+  for (int i = 0; i < n; ++i) paintOne(fb, f, ps[order[i]], g, 1.0, false);
+}
+
+void drawGlyphFishGlow(FrameBuffer& fb) {
+  Pose ps[12];
+  int order[12];
+  for (const Fish& f : M.fish) {
+    Geo g = geoOf(f);
+    if (g.n < 2) continue;
+    int n = buildPoses(f, ps);
+    drawOrder(ps, n, order);
+    for (int i = 0; i < n; ++i) paintOne(fb, f, ps[order[i]], g, 1.0, true);
+  }
+}
+
+// 调试用：把一个字符鱼的位姿全打印出来，核对「谁在左、谁在右、角色有没有认错」
+void glyphFishDump(const Fish& f) {
+  Geo g = geoOf(f);
+  Pose ps[12];
+  int n = buildPoses(f, ps);
+  printf("fish len=%d dir=%d face=%d vk=%.2f cx=%.1f cy=%.1f cell=%dx%d\n",
+         f.len, f.dir, g.face, g.vk, g.cx, g.cy, L.cellW, L.cellH);
+  for (int k = 0; k < n; ++k) {
+    char buf[8] = {0};
+    char32_t c = ps[k].ch;
+    if (c < 128) { buf[0] = (char)c; } else { buf[0] = '?'; }
+    printf("  k=%d role=%d ch=%s bodyIdx=%d x=%.2f y=%.2f rot=%.2f s=%.2f\n",
+           k, ps[k].role, buf, ps[k].bodyIdx, ps[k].x, ps[k].y, ps[k].rot, ps[k].s);
+  }
+}

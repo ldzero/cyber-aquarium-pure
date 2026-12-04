@@ -10,6 +10,8 @@ int winX = INT32_MIN, winY = INT32_MIN;
 
 static std::mt19937 g_rng((unsigned)std::random_device{}());
 
+void simSeed(unsigned s) { g_rng.seed(s); }
+
 double rnd(double a, double b) {
   if (b < a) std::swap(a, b);
   double u = (g_rng() & 0xFFFFFF) / (double)0x1000000;
@@ -364,6 +366,7 @@ static void eat(Fish& f, Pellet& p) {
   BodySize bs = bodySizeFor(f.len);
   f.satiety = clampd(f.satiety + rnd(bs.foodMin, bs.foodMax), 0, 100);
   f.restT = (f.satiety > 99) ? rnd(DIGEST_MIN, DIGEST_MAX) : rnd(0.7, 1.6);
+  f.gGulp = 0.05; // 符号鱼：从喉部往下滑的包块
   (void)p;
 }
 
@@ -965,6 +968,8 @@ void simStep(double dt) {
     f.tailPhase += dt * (1.25 + speed * 1.55);
     f.wag = (f.mode == F_SLEEP || f.petT > 0) ? 0.15
                                               : clampd(0.38 + speed * 0.26, 0.38, WAG_MAX);
+    // 符号鱼的视觉状态（张口/呼吸/眨眼/转身/吐泡）只跟画法有关，像素鱼模式下跳过
+    if (!M.pixelFish && M.glyphMotion) glyphFishStep(f, dt);
   }
   stepHearts(dt);
   stepPuffs(dt);
@@ -1026,6 +1031,7 @@ void stateSave() {
   fprintf(f, "top=%d\n", M.alwaysOnTop ? 1 : 0);
   fprintf(f, "scanline=%d\n", M.scanline ? 1 : 0);
   fprintf(f, "pixel=%d\n", M.pixelFish ? 1 : 0);
+  fprintf(f, "gmotion=%d\n", M.glyphMotion ? 1 : 0);
   fprintf(f, "pos=%d,%d\n", winX, winY);
   fprintf(f, "sand=%d\n", M.sandSeed);
   fprintf(f, "fishCount=%d\n", (int)M.fish.size());
@@ -1059,6 +1065,7 @@ bool stateLoad() {
     else if (!strncmp(line, "top=", 4)) M.alwaysOnTop = atoi(line + 4) != 0;
     else if (!strncmp(line, "scanline=", 9)) M.scanline = atoi(line + 9) != 0;
     else if (!strncmp(line, "pixel=", 6)) M.pixelFish = atoi(line + 6) != 0;
+    else if (!strncmp(line, "gmotion=", 8)) M.glyphMotion = atoi(line + 8) != 0;
     else if (!strncmp(line, "pos=", 4)) sscanf(line + 4, "%d,%d", &winX, &winY);
     else if (!strncmp(line, "sand=", 5)) M.sandSeed = atoi(line + 5);
     else if (!strncmp(line, "fishCount=", 10)) { /* 只作参考，实际按 fish= 行重建 */ }

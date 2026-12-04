@@ -296,7 +296,7 @@ static bool createWindow() {
 }
 
 // ---------------------------------------------------------------- 自检 / 基准 / 截图
-static int runSelfTest() {
+static int runSelfTest(bool glyphMode) {
   int pass = 0, fail = 0;
   auto check = [&](bool ok, const char* what) {
     if (ok) { pass++; printf("  ok   %s\n", what); }
@@ -304,6 +304,9 @@ static int runSelfTest() {
   };
 
   simInit(true);
+  // 符号鱼模式下把画法也跑一遍：自检里的 paint() 会走逐字变换那条路
+  M.pixelFish = !glyphMode;
+  M.glyphMotion = true;
   check(M.fish.size() == 3, "初始 3 条鱼");
   check(M.crab.mode >= C_SLEEP && M.crab.mode <= C_DODGE, "螃蟹状态合法");
 
@@ -373,9 +376,11 @@ static int runBench(int fishCount) {
   while ((int)M.fish.size() < fishCount) addFish(-1, rnd(40, 90));
   relayout();
   const int N = 400;
-  double outPaint[2] = {0, 0};
-  for (int mode = 0; mode < 2; ++mode) {
+  double outPaint[3] = {0, 0, 0};
+  const char* names[3] = {"网格字符", "像素鱼", "符号动态"};
+  for (int mode = 0; mode < 3; ++mode) {
     M.pixelFish = (mode == 1);
+    M.glyphMotion = (mode != 0);
     for (int i = 0; i < 30; ++i) { simStep(FRAME_MS / 1000.0); paint(g_fb); } // 预热
     double stepSum = 0, paintSum = 0;
     for (int i = 0; i < N; ++i) {
@@ -389,12 +394,13 @@ static int runBench(int fishCount) {
       if (i % 90 == 0) { feedAt(rnd(8, COLS - 8), WATER_TOP + 1); stirWater(0.8); }
     }
     outPaint[mode] = paintSum / N;
-    printf("%s  绘制 %.3f ms/帧  模拟 %.3f ms/帧\n", mode ? "像素鱼" : "字符鱼", paintSum / N, stepSum / N);
+    printf("%s  绘制 %.3f ms/帧  模拟 %.3f ms/帧\n", names[mode], paintSum / N, stepSum / N);
   }
   double stepMs = 0;
   printf("网格 %dx%d  画布 %dx%d  %d 帧\n", COLS, ROWS, L.width, L.height, N);
-  printf("像素鱼相对字符鱼：%+.1f%%\n", 100.0 * (outPaint[1] - outPaint[0]) / std::max(0.001, outPaint[0]));
-  printf("15fps 预算 66.7ms 下最重的一档占 %.1f%%\n", 100.0 * std::max(outPaint[0], outPaint[1]) / FRAME_MS);
+  for (int m = 1; m < 3; ++m)
+    printf("%s相对网格字符：%+.1f%%\n", names[m], 100.0 * (outPaint[m] - outPaint[0]) / std::max(0.001, outPaint[0]));
+  printf("15fps 预算 66.7ms 下最重的一档占 %.1f%%\n", 100.0 * std::max({outPaint[0], outPaint[1], outPaint[2]}) / FRAME_MS);
   (void)stepMs;
   return 0;
 }
@@ -556,8 +562,9 @@ static int runMotion() {
   return 0;
 }
 
-static int runShots(const wchar_t* dir) {
+static int runShots(const wchar_t* dir, bool glyph = false) {
   simInit(true);
+  if (glyph) { M.pixelFish = false; M.glyphMotion = true; }
   relayout();
   for (int i = 0; i < 260; ++i) simStep(FRAME_MS / 1000.0);
   feedAt(18, 3.5);
@@ -649,6 +656,121 @@ static int runPixelSheet(const wchar_t* path) {
   return ok ? 0 : 1;
 }
 
+// 符号鱼的相位条：同一串字符排 8 个摆尾相位，加上不同体长的品种各一条。
+// 单帧截图经常正好截到 sin≈0，看起来像「根本没动」——这条专门排除这种误判。
+static int runGlyphSheet(const wchar_t* path) {
+  simInit(true);
+  relayout();
+  M.dark = true;
+  M.pixelFish = false;
+  M.glyphMotion = true;
+  for (int i = 0; i < 120; ++i) simStep(FRAME_MS / 1000.0);
+  M.fish.clear();
+  M.cursor.inside = false;
+  paint(g_fb);
+  for (int i = 0; i < 8; ++i) {
+    Fish f;
+    f.id = i + 1;
+    f.temper = T_CLOWN;
+    f.paint = PAINT_CLOWN;
+    f.len = SPECIES[T_CLOWN].bodyLen;
+    for (int k = 0; k < f.len; ++k) f.body[k] = SPECIES[T_CLOWN].body[k];
+    for (int k = 0; k < f.len; ++k) f.idCol[k] = 0xff8a1f;
+    f.x = 7;
+    f.y = 2.6 + i * 1.95;
+    f.dir = 1;
+    f.gFace = 1;
+    f.mode = F_CRUISE;
+    f.tailPhase = i * (6.2831853 / 8.0);
+    f.gMouth = (i % 3 == 0) ? 0.85 : 0.08;
+    drawGlyphFish(g_fb, f);
+  }
+  bool ok = saveBmp(g_fb, path, 0x061417);
+  printf(ok ? "符号鱼相位条已写入 %ls\n" : "写入失败 %ls\n", path);
+  return ok ? 0 : 1;
+}
+
+// 符号鱼的品种/朝向对照：三种体长 × 左右两个朝向，外加一张张口/转身压缩的姿态
+static int runGlyphSheet2(const wchar_t* path) {
+  simInit(true);
+  relayout();
+  M.dark = true;
+  M.pixelFish = false;
+  M.glyphMotion = true;
+  for (int i = 0; i < 120; ++i) simStep(FRAME_MS / 1000.0);
+  M.fish.clear();
+  M.cursor.inside = false;
+  paint(g_fb);
+  const int lens[4] = {3, 4, 6, 7};
+  for (int r = 0; r < 4; ++r) {
+    for (int c = 0; c < 2; ++c) {
+      Fish f;
+      f.id = r * 2 + c + 1;
+      f.temper = T_CLOWN;
+      f.paint = PAINT_CLOWN;
+      f.len = lens[r];
+      // body 是「尾 → 头」：0 尾尖、len-1 头；倒数第二是眼，1 是尾叉
+      f.body[0] = U'>';
+      f.body[f.len - 1] = U'>';
+      for (int k = 1; k < f.len - 1; ++k) f.body[k] = U'(';
+      if (f.len >= 3) f.body[1] = f.len == 3 ? U'\u00B0' : U'<';
+      if (f.len >= 4) f.body[f.len - 2] = U'\u00B0';
+      for (int k = 0; k < f.len; ++k) f.idCol[k] = 0xff8a1f;
+      f.x = c == 0 ? 7 : 32;
+      f.y = 3.0 + r * 3.6;
+      f.dir = c == 0 ? 1 : -1;
+      f.gFace = f.dir;
+      f.tailPhase = 1.1 + r * 0.7;
+      f.gMouth = (r == 3 && c == 1) ? 0.9 : 0.1;
+      drawGlyphFish(g_fb, f);
+    }
+  }
+  bool ok = saveBmp(g_fb, path, 0x061417);
+  printf(ok ? "品种对照已写入 %ls\n" : "写入失败 %ls\n", path);
+  return ok ? 0 : 1;
+}
+
+// 符号鱼实机定格：固定种子 + 固定摆位，跑 N 秒后存一帧。
+// 同一个种子下「跑 1.0s / 1.1s / 1.2s」三张是连续的，可以拼时序图看转身、吞咽、吐泡。
+static int runGlyphShot(const wchar_t* path, double seconds, bool oldStyle, bool turn, bool eat) {
+  simSeed(20261204);
+  simInit(true);
+  relayout();
+  M.dark = true;
+  M.pixelFish = false;
+  M.glyphMotion = !oldStyle;
+  M.fish.clear();
+  M.pellets.clear();
+  addFish(T_CLOWN, 62);
+  addFish(T_STILL, 55);
+  addFish(T_SHY, 48);
+  if (M.fish.size() >= 3) {
+    M.fish[0].x = turn ? 1.0 : 5;  M.fish[0].y = 6;  M.fish[0].dir = -1;
+    M.fish[1].x = 24; M.fish[1].y = 10; M.fish[1].dir = 1;
+    M.fish[2].x = 41; M.fish[2].y = 14; M.fish[2].dir = 1;
+    for (Fish& f : M.fish) {
+      f.gFace = f.dir;
+      f.gTurnT = 0;
+      f.gPuffT = 1.2 + f.id * 0.8;
+    }
+  }
+  if (eat && !M.fish.empty()) {
+    // 鱼食丢在第 2 条鱼正前方，看它追过去、张口、吞咽包块往下滑
+    const Fish& f1 = M.fish[0];
+    spawnPellet(f1.x + f1.len * 0.5 + f1.dir * 3.0, f1.y - 0.5);
+  }
+  double t = 0;
+  while (t < seconds) {
+    double dt = std::min(1.0 / 15.0, seconds - t);
+    simStep(dt);
+    t += dt;
+  }
+  paint(g_fb);
+  bool ok = saveBmp(g_fb, path, 0x061417);
+  printf(ok ? "符号鱼定格已写入 %ls（t=%.2fs）\n" : "写入失败 %ls\n", path, seconds);
+  return ok ? 0 : 1;
+}
+
 int main() {
   LARGE_INTEGER freq;
   QueryPerformanceFrequency(&freq);
@@ -662,7 +784,7 @@ int main() {
   if (argc > 1) {
     if (!wcscmp(argv[1], L"--selftest")) {
       console = true;
-      int rc = runSelfTest();
+      int rc = runSelfTest(argc > 2 && !wcscmp(argv[2], L"glyph"));
       LocalFree(argv);
       return rc;
     }
@@ -695,9 +817,51 @@ int main() {
       LocalFree(argv);
       return rc;
     }
+    if (!wcscmp(argv[1], L"--glyphshots")) {
+      console = true;
+      int rc = runShots(argc > 2 ? argv[2] : L".", true);
+      LocalFree(argv);
+      return rc;
+    }
     if (!wcscmp(argv[1], L"--pixeltest")) {
       console = true;
       int rc = runPixelSheet(argc > 2 ? argv[2] : L"pixeltest.bmp");
+      LocalFree(argv);
+      return rc;
+    }
+    if (!wcscmp(argv[1], L"--glyphtest")) {
+      console = true;
+      int rc = runGlyphSheet(argc > 2 ? argv[2] : L"glyphtest.bmp");
+      LocalFree(argv);
+      return rc;
+    }
+    if (!wcscmp(argv[1], L"--glyphtest2")) {
+      console = true;
+      int rc = runGlyphSheet2(argc > 2 ? argv[2] : L"glyphtest2.bmp");
+      LocalFree(argv);
+      return rc;
+    }
+    if (!wcscmp(argv[1], L"--glyphdump")) {
+      console = true;
+      simInit(true);
+      relayout();
+      Fish f;
+      f.len = SPECIES[T_CLOWN].bodyLen;
+      for (int k = 0; k < f.len; ++k) f.body[k] = SPECIES[T_CLOWN].body[k];
+      f.x = 20; f.y = 10; f.dir = -1; f.gFace = -1;
+      glyphFishDump(f);
+      f.dir = 1; f.gFace = 1;
+      glyphFishDump(f);
+      LocalFree(argv);
+      return 0;
+    }
+    if (!wcscmp(argv[1], L"--glyphshot")) {
+      console = true;
+      int rc = runGlyphShot(argc > 2 ? argv[2] : L"glyphshot.bmp",
+                            argc > 3 ? _wtof(argv[3]) : 2.0,
+                            argc > 4 && !wcscmp(argv[4], L"old"),
+                            argc > 5 && !wcscmp(argv[5], L"turn"),
+                            argc > 6 && !wcscmp(argv[6], L"eat"));
       LocalFree(argv);
       return rc;
     }

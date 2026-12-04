@@ -161,6 +161,52 @@ void fbAddMask(FrameBuffer& fb, int x, int y, const Glow& gl, u32 color, double 
   }
 }
 
+// 掩码仿射绘制：等比缩放 s、旋转 rot、把掩码里的 (mcx,mcy) 钉到 (cx,cy)。
+// 用「目标像素反查源掩码 + 双线性采样」而不是正向扫描，避免旋转后出现空洞。
+void fbMaskXform(FrameBuffer& fb, const uint8_t* a, int w, int h, double mcx, double mcy,
+                 double cx, double cy, double rot, double s, u32 color, double alpha, bool add) {
+  int A0 = (int)lround(clampd(alpha, 0, 1) * 255);
+  if (!a || w <= 0 || h <= 0 || A0 <= 0 || s < 0.02) return;
+  double cs = std::cos(rot), sn = std::sin(rot);
+  // 四角变换后取包围盒
+  double xs[4], ys[4];
+  const double px[4] = {0, (double)w, 0, (double)w};
+  const double py[4] = {0, 0, (double)h, (double)h};
+  for (int i = 0; i < 4; ++i) {
+    double u = px[i] - mcx, v = py[i] - mcy;
+    xs[i] = cx + s * (cs * u - sn * v);
+    ys[i] = cy + s * (sn * u + cs * v);
+  }
+  int x0 = (int)std::floor(std::min({xs[0], xs[1], xs[2], xs[3]}));
+  int x1 = (int)std::ceil(std::max({xs[0], xs[1], xs[2], xs[3]}));
+  int y0 = (int)std::floor(std::min({ys[0], ys[1], ys[2], ys[3]}));
+  int y1 = (int)std::ceil(std::max({ys[0], ys[1], ys[2], ys[3]}));
+  x0 = std::max(0, x0); y0 = std::max(0, y0);
+  x1 = std::min(fb.w - 1, x1); y1 = std::min(fb.h - 1, y1);
+  double inv = 1.0 / s;
+  for (int y = y0; y <= y1; ++y) {
+    double dy = y + 0.5 - cy;
+    for (int x = x0; x <= x1; ++x) {
+      double dx = x + 0.5 - cx;
+      double u = (cs * dx + sn * dy) * inv + mcx;
+      double v = (-sn * dx + cs * dy) * inv + mcy;
+      if (u < -1 || v < -1 || u > w || v > h) continue;
+      double uu = clampd(u, 0, w - 1.001), vv = clampd(v, 0, h - 1.001);
+      int iu = (int)uu, iv = (int)vv;
+      int iu1 = std::min(iu + 1, w - 1), iv1 = std::min(iv + 1, h - 1);
+      double fu = uu - iu, fv = vv - iv;
+      double c = a[(size_t)iv * w + iu] * (1 - fu) * (1 - fv) +
+                 a[(size_t)iv * w + iu1] * fu * (1 - fv) +
+                 a[(size_t)iv1 * w + iu] * (1 - fu) * fv +
+                 a[(size_t)iv1 * w + iu1] * fu * fv;
+      int A = (int)lround(c * A0 / 255.0);
+      if (A <= 0) continue;
+      if (add) blendAdd(fb.px[(size_t)y * fb.w + x], color, A);
+      else blendOver(fb.px[(size_t)y * fb.w + x], color, A);
+    }
+  }
+}
+
 void fbText(FrameBuffer& fb, int x, int y, const std::u32string& s, u32 color, Atlas& at, double alpha) {
   int cx = x;
   for (cpt cp : s) {
@@ -374,7 +420,7 @@ static u32 fishLookColor(const Fish& f, int i) {
   return f.idCol[std::min(11, i)];
 }
 
-static u32 fishCharColor(const Fish& f, int i) {
+u32 fishCharColor(const Fish& f, int i) {
   if (f.scare > 0) return 0xffffff;
   u32 c = fishLookColor(f, i);
   double grey = HUNGER_GREY[hungerTier(f)];
@@ -391,8 +437,10 @@ static void composeFish() {
     int c0 = (int)lround(f.x);
     int r0 = (int)lround(f.y);
     int n = fishRender(f, body, dr);
-    // 像素鱼模式下身体不进取字网格，但「睡着」和「冒爱心」仍是字符标注，两种模式共用
-    if (!M.pixelFish) {
+    // 像素鱼模式下身体不进字符网格；符号鱼动态模式下身体由 drawGlyphFish 直接画进位图，
+    // 也不进网格（否则会和带旋转/缩放的版本重叠成双影）。
+    bool bodyInGrid = !M.pixelFish && !M.glyphMotion;
+    if (bodyInGrid) {
       for (int i = 0; i < n; ++i) put(c0 + i, r0 + dr[i], body[i], fishCharColor(f, i));
     }
     if (asleep) put(c0 + n + 1, r0 - 1, ((int)(M.t * 0.8) % 2 == 0) ? U'z' : U'Z', 0x2f8e89);
@@ -797,7 +845,8 @@ static void drawGlow(FrameBuffer& fb) {
   char32_t body[12];
   int dr[12];
   for (const Fish& f : M.fish) {
-    if (M.pixelFish) break; // 像素鱼走自己的径向辉光，见 drawPixelFishGlow
+    if (M.pixelFish) break;                 // 像素鱼走自己的径向辉光，见 drawPixelFishGlow
+    if (M.glyphMotion) break;               // 符号鱼动态走逐字变换辉光，见 drawGlyphFishGlow
     int c0 = (int)lround(f.x), r0 = (int)lround(f.y);
     int n = fishRender(f, body, dr); // 与 composeFish 用同一份展开结果，辉光才不会错位
     // 受惊时整条鱼炸白
@@ -896,6 +945,10 @@ void paint(FrameBuffer& fb) {
     // 像素鱼夹在两层字符之间：先辉光后身体，再让前景水草压上来
     drawPixelFishGlow(fb);
     for (const Fish& f : M.fish) drawPixelFish(fb, f);
+  } else if (M.glyphMotion) {
+    // 符号鱼同理，只是身体由「逐字等比缩放 + 旋转」拼出来
+    drawGlyphFishGlow(fb);
+    for (const Fish& f : M.fish) drawGlyphFish(fb, f);
   }
   drawGridInto(fb, 1);   // 前景层字符（近草/近气泡/爱心/螃蟹/HUD）
   drawFrameInto(fb); // 最后画边框：鱼游出缸时从框线后面消失

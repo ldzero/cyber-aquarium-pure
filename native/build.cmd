@@ -7,7 +7,7 @@ if not exist build mkdir build
 
 echo [1/3] 编译主程序...
 g++ -std=c++17 -O2 -DUNICODE -D_UNICODE -fno-exceptions -fno-rtti ^
-    src\main.cpp src\sim.cpp src\draw.cpp src\font.cpp src\menu.cpp ^
+    src\main.cpp src\sim.cpp src\draw.cpp src\font.cpp src\glyphfish.cpp src\menu.cpp ^
     -o build\cyber-aquarium.exe ^
     -lgdi32 -luser32 -lshell32 -static -s
 if errorlevel 1 goto :fail

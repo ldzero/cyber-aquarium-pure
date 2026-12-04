@@ -151,6 +151,22 @@ const Glyph* Atlas::get(cpt cp) {
     for (int xx = 0; xx < gl.w; ++xx)
       gl.a[(size_t)yy * gl.w + xx] = src[(size_t)yy * srcStride + xx * 4]; // B 通道
 
+  // 墨迹外框：符号鱼按墨高做等比拟合要用到，烘焙时算一次就够
+  int ix0 = 1 << 30, iy0 = 1 << 30, ix1 = -1, iy1 = -1;
+  for (int yy = 0; yy < gl.h; ++yy)
+    for (int xx = 0; xx < gl.w; ++xx)
+      if (gl.a[(size_t)yy * gl.w + xx] > 12) {
+        if (xx < ix0) ix0 = xx;
+        if (xx > ix1) ix1 = xx;
+        if (yy < iy0) iy0 = yy;
+        if (yy > iy1) iy1 = yy;
+      }
+  if (ix1 < 0) { // 空白字形（空格之类）给一个占位框，别让后续除零
+    gl.ix = gl.w / 2; gl.iy = gl.h / 2; gl.iw = 1; gl.ih = 1;
+  } else {
+    gl.ix = ix0; gl.iy = iy0; gl.iw = ix1 - ix0 + 1; gl.ih = iy1 - iy0 + 1;
+  }
+
   SelectObject(sdc, oldF);
   DeleteObject(f);
   SelectObject(sdc, oldBmp);
