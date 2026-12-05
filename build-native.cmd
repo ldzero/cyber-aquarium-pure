@@ -9,6 +9,7 @@ echo [1/3] 编译主程序...
 g++ -std=c++17 -O2 -DUNICODE -D_UNICODE -fno-exceptions -fno-rtti ^
     src\main.cpp ^
     src\sim.cpp src\sim-core.cpp src\sim-fish.cpp src\sim-crab.cpp src\sim-env.cpp ^
+    src\species-json.cpp ^
     src\fb.cpp src\draw.cpp src\font.cpp src\glyphfish.cpp src\menu.cpp ^
     -o build\cyber-aquarium.exe ^
     -lgdi32 -luser32 -lshell32 -static -s

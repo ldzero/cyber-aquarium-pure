@@ -276,12 +276,19 @@ static void stepPetting(double dt) {
   if (M.t - cur.stamp < 0.08) M.petHold += dt;
   else M.petHold = 0;
 
-  if (M.petHold >= PET_DWELL[target->temper]) {
+  // 按 temper 字段匹配品种
+  const SpeciesDef* sp = nullptr;
+  for (const SpeciesDef& s : SPECIES) {
+    if (s.temper == target->temper) { sp = &s; break; }
+  }
+  if (!sp) sp = &SPECIES[std::min((int)target->temper, (int)SPECIES.size() - 1)];
+  if (M.petHold >= sp->petDwell) {
     target->petT = 0.25;
     target->modeT = std::max(target->modeT, 0.6);
+    double gap = sp->petHeartGap;
     M.petHeartT -= dt;
     if (M.petHeartT <= 0 && (int)M.hearts.size() < HEART_CAP) {
-      M.petHeartT = PET_HEART_GAP[target->temper] * rnd(0.8, 1.3);
+      M.petHeartT = gap * rnd(0.8, 1.3);
       Heart h;
       h.x = target->x + rnd(0, target->len);
       h.y = target->y - 1;

@@ -17,10 +17,10 @@ namespace {
 
 constexpr double kPi = 3.14159265358979323846;
 
-enum GRole { GR_HEAD = 0, GR_EYE, GR_RIB, GR_FILL, GR_TAILA, GR_TAILB };
+enum GRole { GR_HEAD = 0, GR_EYE, GR_GILL, GR_BODY, GR_TAILA, GR_TAILB };
 
 // 每个角色的目标墨迹高度（×格高）。只定高度，宽度由字形自身比例决定。
-const double TGT[6] = {0.62, 0.20, 0.85, 0.45, 0.50, 0.55};
+const double TGT[6] = {0.62, 0.50, 0.85, 0.85, 0.50, 0.55};
 // 旋转权重：头几乎不转（不然鱼头会甩），体节跟切线走，尾鳍最灵
 const double ROTW[6] = {0.25, 0.45, 0.90, 0.95, 0.65, 0.65};
 
@@ -30,20 +30,7 @@ constexpr double PITCH_K = 0.92;  // 字距（×格宽）：略小于一格，�
 constexpr double AMP_K = 0.32;    // 摆幅（×格高）
 constexpr double TURN_T = 0.50;   // 转身时长
 
-// 镜像字符表：朝右的鱼身字符串，朝左时逐位换成反向字符
-char32_t mirrorCh(char32_t c) {
-  switch (c) {
-    case U'<': return U'>';
-    case U'>': return U'<';
-    case U'(': return U')';
-    case U')': return U'(';
-    case U'/': return U'\\';
-    case U'\\': return U'/';
-    case U'[': return U']';
-    case U']': return U'[';
-    default: return c;
-  }
-}
+// 鱼身按「头朝左」书写（<O)))><）；朝右时逐字镜像。镜像表在 sim-fish.cpp 的 mirrorFishChar。
 
 struct View { int face; double k; };
 
@@ -59,7 +46,7 @@ View viewOf(const Fish& f) {
 
 struct Pose {
   char32_t ch = 0;
-  int role = GR_FILL;
+  int role = GR_BODY;
   int bodyIdx = 0;   // f.body 的下标（取色用）
   double x = 0, y = 0, rot = 0, s = 1, u = 0;
 };
@@ -89,12 +76,16 @@ Geo geoOf(const Fish& f) {
   return g;
 }
 
-int roleOf(int k, int n, char32_t ch) {
-  if (k == 0) return GR_HEAD;
-  if (k == 1 && n >= 3) return GR_EYE;
-  if (k == n - 2) return GR_TAILA;
-  if (k == n - 1) return GR_TAILB;
-  return (ch == U')' || ch == U'(') ? GR_RIB : GR_FILL;
+// 部位只由「从头往尾数第几个字符」决定，不再看字形本身：
+//   第 1 个 = 鱼头，第 2 个 = 鱼眼，第 3 个 = 鱼鳃，最后 2 个 = 鱼尾，其余 = 鱼身。
+// 这样 '0' 放在身体中段就只是普通鱼身，'*' 放在第 2 位就会被当成眼睛。
+int roleOf(int i, int n) {
+  if (i == 0) return GR_HEAD;
+  if (i == 1 && n >= 3) return GR_EYE;
+  if (i == 2 && n >= 5) return GR_GILL;
+  if (i == n - 1) return GR_TAILB;
+  if (i == n - 2 && n >= 4) return GR_TAILA;
+  return GR_BODY;
 }
 
 // 吞咽包块：一个沿身体下滑的高斯鼓包（s 上放大），是「吃」这个动作的读点
@@ -116,7 +107,11 @@ int buildPoses(const Fish& f, Pose* out) {
   Geo g = geoOf(f);
   const int n = g.n;
   const double span = std::max(1, n - 1);
-  const double A = g.cellH * AMP_K * wagDamp(f);
+  // 摆幅跟「当前在干什么」挂钩：睡觉几乎不摆，冲刺炸尾，巡航按划水强度起伏
+  double wagMul = f.mode == F_SLEEP ? 0.15
+                : (f.mode == F_BURST ? 1.5
+                : (0.6 + 0.4 * f.effort));
+  const double A = g.cellH * AMP_K * wagDamp(f) * wagMul;
   const double ph = f.tailPhase;
 
   auto waveAt = [&](double u) {
@@ -139,11 +134,10 @@ int buildPoses(const Fish& f, Pose* out) {
   int cnt = 0;
   for (int k = 0; k < n; ++k) {
     double u = k / span;
-    int bodyIdx = n - 1 - k;                       // body[] 是「尾 → 头」
+    int bodyIdx = k;                               // body[] 是「头 → 尾」，k 也是从头数
     char32_t raw = f.body[bodyIdx];
-    char32_t ch = g.face < 0 ? mirrorCh(raw) : raw;
-    // 角色按**原始**字符判定：镜像之后 ')' 变 '('，用镜像后的字符会把肋骨认成填充
-    int role = roleOf(k, n, raw);
+    char32_t ch = g.face > 0 ? mirrorFishChar(raw) : raw;
+    int role = roleOf(k, n);
 
     const Glyph* gl = at->get(ch);
     double inkH = gl ? std::max(1, gl->ih) : 1;
@@ -156,8 +150,8 @@ int buildPoses(const Fish& f, Pose* out) {
 
     // 等比基准：先把该角色的墨迹高度拟合到 TGT，再让体节从前往后收细
     double s = (TGT[role] * g.cellH) / inkH;
-    if (role == GR_RIB) s *= 1.00 - 0.22 * u;
-    else if (role == GR_FILL) s *= 1.00 - 0.18 * u;
+    if (role == GR_GILL) s *= 1.00 - 0.22 * u;
+    else if (role == GR_BODY) s *= 1.00 - 0.18 * u;
 
     double m = f.gMouth;
     if (role == GR_HEAD) {
@@ -200,7 +194,7 @@ void drawOrder(const Pose* ps, int n, int* order) {
   for (int k = n - 1; k >= 1; --k)
     if (ps[k].role == GR_TAILA || ps[k].role == GR_TAILB) order[m++] = k; // 尾鳍：从尾尖往里画
   for (int k = 0; k < n; ++k)
-    if (ps[k].role == GR_RIB || ps[k].role == GR_FILL) order[m++] = k;   // 体节
+    if (ps[k].role == GR_GILL || ps[k].role == GR_BODY) order[m++] = k;   // 体节
   for (int k = 0; k < n; ++k)
     if (ps[k].role == GR_HEAD) order[m++] = k;                            // 头压体
   for (int k = 0; k < n; ++k)
@@ -213,6 +207,13 @@ void paintOne(FrameBuffer& fb, const Fish& f, const Pose& p, const Geo& g, doubl
   if (!gl) return;
   // 眼睛不跟条纹走：小丑鱼第 6 条是近黑色条纹，拿它当眼就完全看不见了
   u32 col = p.role == GR_EYE ? 0xbfe9e4 : fishCharColor(f, p.bodyIdx);
+  double s = p.s;
+  // 受惊：整条鱼炸白 + 微微胀大。行为层只是猛冲，这里补上「吓炸毛」的读点
+  if (f.scare > 0) {
+    double k = clampd(f.scare / 1.1, 0, 1);
+    col = mixHex(col, 0xfff0b8, 0.55 * k);
+    s *= 1 + 0.12 * k;
+  }
   double ia = 0.35 + 0.65 * g.vk;   // 压得越扁越透，读成「侧身掠过去」而不是「画面崩了一下」
   if (glow) {
     int R = std::max(4, (int)lround(g.cellW * 1.1));
@@ -221,7 +222,7 @@ void paintOne(FrameBuffer& fb, const Fish& f, const Pose& p, const Geo& g, doubl
     // 辉光掩码里，字形位图的 (0,0) 落在 (R,R)
     fbMaskXform(fb, gw->a.data(), gw->w, gw->h,
                 gl->ix + R + gl->iw * 0.5, gl->iy + R + gl->ih * 0.5,
-                p.x, p.y, p.rot, p.s, col, 0.30 * ia, true);
+                p.x, p.y, p.rot, s, col, 0.30 * ia, true);
     return;
   }
   // 描边：浅色壁纸下没有它就糊成一片。和网格渲染一致——暗色掩码先压 1px。
@@ -230,10 +231,10 @@ void paintOne(FrameBuffer& fb, const Fish& f, const Pose& p, const Geo& g, doubl
   const double edge = M.minimal ? 0.80 : 0.62;
   fbMaskXform(fb, gl->a.data(), gl->w, gl->h,
               gl->ix + gl->iw * 0.5, gl->iy + gl->ih * 0.5,
-              p.x, p.y + 1.0, p.rot, p.s, 0x02080b, edge * alpha * ia, false);
+              p.x, p.y + 1.0, p.rot, s, 0x02080b, edge * alpha * ia, false);
   fbMaskXform(fb, gl->a.data(), gl->w, gl->h,
               gl->ix + gl->iw * 0.5, gl->iy + gl->ih * 0.5,
-              p.x, p.y, p.rot, p.s, col, alpha * ia, false);
+              p.x, p.y, p.rot, s, col, alpha * ia, false);
 }
 
 // 嘴尖（像素坐标）：头字符墨迹的外缘。直接拿鱼心当嘴会偏一整颗头。
@@ -277,9 +278,9 @@ void glyphFishStep(Fish& f, double dt) {
   if (f.gBlinkT <= 0) { f.gBlink = 1; f.gBlinkT = 2.6 + rnd(0, 2.6); }
   f.gBlink = std::max(0.0, f.gBlink - dt * 7.5);
 
-  // 吞咽包块往下滑；咀嚼是尾部的小幅抖动
+  // 吞咽包块往下滑；速度按体长缩放——同样时长里大鱼要吞过更多字符，不然读成卡住
   if (f.gGulp >= 0) {
-    f.gGulp += dt * 1.25;
+    f.gGulp += dt * (1.25 * (f.len / 7.0));
     if (f.gGulp > 1.15) f.gGulp = -1;
   }
   f.gChew = std::max(0.0, f.gChew - dt * 0.55);
@@ -306,15 +307,19 @@ void glyphFishStep(Fish& f, double dt) {
   } else {
     f.gPuffT -= dt;
     if (f.gPuffT <= 0) { f.gPuffN = 1 + rndi(0, 2); f.gPuffDone = 0; f.gPuffTmr = 0; }
-    // 平时口部随呼吸微开微合；鱼食就在嘴边时张开等咬
+    // 平时口部随呼吸微开微合；鱼食就在嘴边时张开等咬。
+    // 5 格外闭嘴、1.2 格内张满：贴到嘴边才张到最大，咬合那一下才读得出来
     mouthTarget = 0.08 + 0.07 * std::sin(M.t * 1.4 + f.seed);
     double mx, my;
     mouthPx(f, mx, my);
     double mcx = (mx - L.pad) / L.cellW, mcy = (my - L.pad) / L.cellH;
     for (const Pellet& p : M.pellets) {
       double d = std::hypot(p.x - mcx, p.y - mcy);
-      if (d < 4.0) mouthTarget = std::max(mouthTarget, clampd(1.0 - d / 4.0, 0, 1));
+      mouthTarget = std::max(mouthTarget, clampd((5.0 - d) / 3.8, 0, 1));
     }
+    // 咀嚼：咬完的零点几秒里嘴保持半张、一顿一顿地动
+    if (f.gChew > 0.01)
+      mouthTarget = std::max(mouthTarget, 0.25 + 0.20 * std::sin(M.t * 18.0));
   }
   f.gMouth += (clampd(mouthTarget, 0, 1) - f.gMouth) * std::min(1.0, dt * 12.0);
 }

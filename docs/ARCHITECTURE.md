@@ -50,6 +50,7 @@
 
 ### 我想加一种新鱼
 → [sim-core.cpp](../src/sim-core.cpp) 的 `SPECIES[4]` 加一行（注意 Temper 枚举只有 4 种，要加性格得改 aq.h）。
+→ body 字符串按「头 → 尾」写，且按鱼头朝左绘制（ASCII 惯例，如 `<O)))><`）：第 1 个 = 鱼头、第 2 个 = 鱼眼、第 3 个 = 鱼鳃、最后 2 个 = 鱼尾、其余 = 鱼身。部位只由位置决定，与字形无关（见 [glyphfish.cpp](../src/glyphfish.cpp) 的 `roleOf`）。
 → [aq.h](../src/aq.h) 的 `Temper` 枚举和 `PET_DWELL` / `PET_HEART_GAP` / `SLEEP_WEIGHT` 数组。
 
 ### 我想改鱼的画法（像素/符号/字符）

@@ -53,6 +53,11 @@ void simInit(bool fresh) {
   LONGLONG f = 0;
   QueryPerformanceFrequency((LARGE_INTEGER*)&f);
   M.qpcFreq = f > 0 ? (double)f : 1000.0;
+
+  // 品种表：先确保有内置默认，再从 species.json 覆盖（JSON 成功时会自动替换）
+  initDefaultSpecies();
+  loadSpeciesFromJson();
+
   M.fish.clear();
   M.plants.clear();
   M.pellets.clear();
@@ -69,9 +74,10 @@ void simInit(bool fresh) {
   seedPlants();
   seedDust();
   seedVents();
-  addFish(T_CLOWN, 4);
-  addFish(-1, rnd(18, 25));
-  addFish(-1, rnd(18, 25));
+  // 开局每种鱼各来一条（最多 4 条），保证一上来就能看到不同种类
+  int kinds = std::min(4, (int)SPECIES.size());
+  for (int i = 0; i < kinds; ++i) addFishSpecies(i, i == 0 ? 4 : rnd(18, 25));
+  while ((int)M.fish.size() < 4) addFish(-1, rnd(18, 25)); // 品种不足 4 种时随机补齐
   M.crab.x = rnd(2.5, 30);
   for (int i = 0; i < 2; ++i) spawnBubble(rnd(3, COLS - 4), rnd(WATER_TOP + 2, WATER_BOTTOM));
 }
@@ -87,6 +93,7 @@ void stateSave() {
   fprintf(f, "pixel=%d\n", M.pixelFish ? 1 : 0);
   fprintf(f, "gmotion=%d\n", M.glyphMotion ? 1 : 0);
   fprintf(f, "minimal=%d\n", M.minimal ? 1 : 0);
+  fprintf(f, "bodyOrder=head\n"); // body 字段的书写方向；读档时鱼身已一律按品种表重建，这行只给老版本/人看
   fprintf(f, "pos=%d,%d\n", winX, winY);
   fprintf(f, "sand=%d\n", M.sandSeed);
   fprintf(f, "fishCount=%d\n", (int)M.fish.size());
@@ -116,6 +123,15 @@ void renderModeSet(int m) {
 
 int renderModeGet() { return M.pixelFish ? 1 : (M.glyphMotion ? 2 : 0); }
 
+// 按 temper 找品种。品种表的下标和 temper 没有对应关系（配置里可以任意排序），
+// 拿下标当 temper 用会取到别的品种，颜色、鱼身全跟着错。
+static const SpeciesDef* speciesForTemper(int t) {
+  for (const SpeciesDef& s : SPECIES)
+    if ((int)s.temper == t) return &s;
+  int i = std::max(0, std::min(t, (int)SPECIES.size() - 1));
+  return &SPECIES[i];
+}
+
 bool stateLoad() {
   FILE* f = _wfopen(statePath().c_str(), L"rb");
   if (!f) return false;
@@ -141,25 +157,22 @@ bool stateLoad() {
         Fish fi;
         fi.id = id;
         fi.temper = (Temper)std::max(0, std::min(3, temper));
-        fi.len = std::max(2, std::min(12, len));
-        const SpeciesDef& sp = SPECIES[fi.temper];
-        fi.base = sp.base;
-        fi.greed = sp.greed;
-        // 从 UTF-8 还原 body
-        int bi = 0;
-        for (const char* p = body; *p && bi < fi.len;) {
-          unsigned char c = (unsigned char)*p;
-          if (c < 0x80) { fi.body[bi++] = c; p++; }
-          else if (c == 0xC2 && (unsigned char)p[1] == 0xB7) { fi.body[bi++] = 0x00B7; p += 2; }
-          else if (c == 0xC2 && (unsigned char)p[1] == 0xB0) { fi.body[bi++] = 0x00B0; p += 2; }
-          else { fi.body[bi++] = '?'; p += 2; }
-        }
-        if (bi == 0) { for (int i = 0; i < fi.len; ++i) fi.body[i] = sp.body[i]; }
+        // 外观一律从品种表现取：species.json 才是「这条鱼长什么样」的唯一出处。
+        // 存档里的 body 只是写入存档那一刻的样子，配置改过之后还拿它画，画面就和
+        // 配置对不上（长度还会和 len 脱节）。所以鱼身按 temper 重新铺，存档只保留
+        // 个体状态：位置、饥饿、条数。
+        const SpeciesDef* sp = speciesForTemper((int)fi.temper);
+        fi.len = std::max(2, std::min(12, sp->bodyLen));
+        for (int i = 0; i < fi.len; ++i) fi.body[i] = sp->body[i];
+        fi.base = sp->base;
+        fi.greed = sp->greed;
         fi.satiety = sat;
         static const u32 CLOWN_BANDS[7] = {0xff2d00, 0xffe9a8, 0xff5a00, 0xff7a00, 0xffe9a8, 0x240800, 0xff8a1f};
         fi.paint = fi.temper == T_CLOWN ? PAINT_CLOWN : PAINT_MONO;
+        // 色表按「尾 → 头」写，body 是「头 → 尾」，索引反过来取
         for (int i = 0; i < fi.len; ++i)
-          fi.idCol[i] = fi.temper == T_CLOWN ? CLOWN_BANDS[std::min(6, i)] : SPECIES[fi.temper].color;
+          fi.idCol[i] = fi.temper == T_CLOWN ? CLOWN_BANDS[std::min(6, fi.len - 1 - i)]
+                                             : sp->color;
         fi.seed = rnd(0, 6.28);
         fi.x = rnd(2, COLS - fi.len - 2);
         fi.y = rnd(WATER_TOP + 1.6, WATER_BOTTOM - 1.0);

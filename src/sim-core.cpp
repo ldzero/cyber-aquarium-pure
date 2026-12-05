@@ -33,26 +33,46 @@ u32 mixHex(u32 a, u32 b, double t) {
 
 Layout layoutFor(const wchar_t* name) {
   Layout l;
-  if (!wcscmp(name, L"small")) { l.cellW = 6; l.cellH = 11; l.pad = 11; }
-  else if (!wcscmp(name, L"large")) { l.cellW = 9; l.cellH = 17; l.pad = 14; }
-  else { l.cellW = 7; l.cellH = 13; l.pad = 12; }
+  if (!wcscmp(name, L"small")) { l.cellW = 7; l.cellH = 13; l.pad = 12; }
+  else if (!wcscmp(name, L"large")) { l.cellW = 14; l.cellH = 26; l.pad = 20; }
+  else { l.cellW = 10; l.cellH = 19; l.pad = 16; }
   l.width = COLS * l.cellW + l.pad * 2;
   l.height = ROWS * l.cellH + l.pad * 2;
   return l;
 }
 
 // ---------------------------------------------------------------- 品种表
-static const char32_t B_CLOWN[] = U"><(((\u00B7>";
-static const char32_t B_NEEDLE[] = U"><>";
-static const char32_t B_ROUND[] = U"><\u00B0>";
-static const char32_t B_CURL[] = U"><@((>";
+// 默认品种表（首次启动会被 species.json 覆盖）
+// 性格参数对应 Temper：0=shy 1=still 2=calm 3=clown
+std::vector<SpeciesDef> SPECIES;
 
-const SpeciesDef SPECIES[4] = {
-  {"clown", 2.4, 1.25, 0xff5a00, B_CLOWN, 7},
-  {"shy", 2.6, 0.80, 0x6ef9ff, B_NEEDLE, 3},
-  {"still", 2.2, 1.00, 0xff8ada, B_ROUND, 4},
-  {"calm", 1.9, 0.95, 0xffe28a, B_CLOWN, 7},
-};
+void initDefaultSpecies() {
+  if (!SPECIES.empty()) return;
+  SpeciesDef sp;
+  sp.key = "clown"; sp.base = 2.4; sp.greed = 1.25; sp.color = 0xff5a00;
+  sp.bodyLen = 7; sp.temper = 3; sp.sleepWeight = 1.2; sp.petDwell = 0.45; sp.petHeartGap = 0.62;
+  char32_t body0[] = U"<\u00B7)))><";
+  for (int i = 0; i < 7; ++i) sp.body[i] = body0[i];
+  SPECIES.push_back(sp);
+
+  sp.key = "shy"; sp.base = 2.6; sp.greed = 0.80; sp.color = 0x6ef9ff;
+  sp.bodyLen = 3; sp.temper = 0; sp.sleepWeight = 0.8; sp.petDwell = 0.85; sp.petHeartGap = 0.95;
+  char32_t body1[] = U"<><";
+  for (int i = 0; i < 3; ++i) sp.body[i] = body1[i];
+  SPECIES.push_back(sp);
+
+  sp.key = "still"; sp.base = 2.2; sp.greed = 1.00; sp.color = 0xff8ada;
+  sp.bodyLen = 4; sp.temper = 1; sp.sleepWeight = 1.8; sp.petDwell = 0.60; sp.petHeartGap = 0.78;
+  char32_t body2[] = U"<\u00B0><";
+  for (int i = 0; i < 4; ++i) sp.body[i] = body2[i];
+  SPECIES.push_back(sp);
+
+  sp.key = "calm"; sp.base = 1.9; sp.greed = 0.95; sp.color = 0xffe28a;
+  sp.bodyLen = 7; sp.temper = 2; sp.sleepWeight = 2.2; sp.petDwell = 0.55; sp.petHeartGap = 0.85;
+  char32_t body3[] = U"<\u00B7)))><";
+  for (int i = 0; i < 7; ++i) sp.body[i] = body3[i];
+  SPECIES.push_back(sp);
+}
 
 BodySize bodySizeFor(int len) {
   switch (len) {

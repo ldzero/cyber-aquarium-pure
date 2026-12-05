@@ -48,6 +48,17 @@ static void enableDpiAware() {
   }
 }
 
+// 根据系统 DPI 自动选初始尺寸档（只在首次启动、用户没手动选过时生效）。
+// 高 DPI 屏（150%/200%）上小档字体会显得很小，自动抬一档。
+static int autoSizeForDpi() {
+  HDC dc = GetDC(nullptr);
+  int dpi = dc ? GetDeviceCaps(dc, LOGPIXELSX) : 96;
+  if (dc) ReleaseDC(nullptr, dc);
+  if (dpi >= 144) return 2;   // 150%~200% DPI → large
+  if (dpi >= 120) return 1;   // 125% DPI → medium
+  return 0;                  // 100% DPI → small
+}
+
 static void relayout() {
   L = layoutFor(sizeName(M.sizeIdx));
   fbCreate(g_fb, L.width, L.height, nullptr);
@@ -347,18 +358,16 @@ static int runClickTest() {
 
   struct Toggle { int id; bool* field; const char* name; };
   bool d0 = M.dark, s0 = M.scanline, p0 = M.pixelFish, g0 = M.glyphMotion, t0 = M.alwaysOnTop;
-  bool n0 = M.minimal;
   Toggle toggles[] = {
     {MI_THEME,       &M.dark,       "主题设置"},
     {MI_SCANLINE,    &M.scanline,   "扫描线"},
-    {MI_MINIMAL,     &M.minimal,    "纯净画面"},
     {MI_PIXELFISH,   &M.pixelFish,  "像素鱼"},
     {MI_GLYPHMOTION, &M.glyphMotion,"符号鱼动态"},
     {MI_TOP,         &M.alwaysOnTop,"总在最前"},
   };
   for (const Toggle& tg : toggles) {
     // 每轮都从同一个基线出发（互斥开关会顺手改别的字段）
-    M.dark = d0; M.scanline = s0; M.pixelFish = p0; M.glyphMotion = g0; M.alwaysOnTop = t0; M.minimal = n0;
+    M.dark = d0; M.scanline = s0; M.pixelFish = p0; M.glyphMotion = g0; M.alwaysOnTop = t0;
     double cx = 0, cy = 0;
     bool found = menuRowCenter(tg.id, &cx, &cy);
     bool before = *tg.field;
@@ -378,7 +387,7 @@ static int runClickTest() {
     }
     paint(g_fb);
   }
-  M.dark = d0; M.scanline = s0; M.pixelFish = p0; M.glyphMotion = g0; M.alwaysOnTop = t0; M.minimal = n0;
+  M.dark = d0; M.scanline = s0; M.pixelFish = p0; M.glyphMotion = g0; M.alwaysOnTop = t0;
 
   // 尺寸：点「大」的圆点，应改档位并请求重排
   {
@@ -440,7 +449,7 @@ static int runClickTest() {
     MENU.open = false;
   }
 
-  M.dark = d0; M.scanline = s0; M.pixelFish = p0; M.glyphMotion = g0; M.alwaysOnTop = t0; M.minimal = n0;
+  M.dark = d0; M.scanline = s0; M.pixelFish = p0; M.glyphMotion = g0; M.alwaysOnTop = t0;
   DestroyWindow(g_hwnd);
   g_hwnd = nullptr;
   printf("\n点击链路: %d 通过, %d 失败\n", pass, fail);
@@ -459,7 +468,7 @@ static int runSelfTest(bool glyphMode) {
   simInit(true);
   // 符号鱼模式下把画法也跑一遍：自检里的 paint() 会走逐字变换那条路
   renderModeSet(glyphMode ? 2 : 1);
-  check(M.fish.size() == 3, "初始 3 条鱼");
+  check(M.fish.size() == 4, "初始 4 条鱼（品种各异）");
   check(M.crab.mode >= C_SLEEP && M.crab.mode <= C_DODGE, "螃蟹状态合法");
 
   double sat0 = M.fish[0].satiety;
@@ -468,6 +477,26 @@ static int runSelfTest(bool glyphMode) {
   check(M.pellets.size() > pf0 && M.feeds == 1, "喂食生成鱼食");
   for (int i = 0; i < 200; ++i) simStep(FRAME_MS / 1000.0);
   check(M.fish[0].satiety >= sat0 - 1.0, "吃食后饥饿不下降");
+
+  // 追食闭环：鱼食落在鱼身中段、还偏下一点（嘴不会正好对着）。旧逻辑拿嘴算方向
+  // 又拿嘴算位移，这种位置会左右抖着永远咬不到，这条断言就是防它复发。
+  // 只留一条鱼，免得同伴抢食让结果不稳定。
+  {
+    std::vector<Fish> saved = M.fish;
+    M.fish.clear();
+    Fish fe = saved[0];
+    fe.x = 20; fe.y = 8; fe.dir = 1; fe.gFace = 1;
+    fe.mode = F_CRUISE; fe.modeT = 5;
+    fe.satiety = 20; fe.restT = 0; fe.scare = 0;
+    fe.falling = false; fe.returning = false; fe.bumpT = 0; fe.petT = 0;
+    M.fish.push_back(fe);
+    M.pellets.clear();
+    spawnPellet(fe.x + fe.len * 0.5, fe.y + 1.5);
+    double satEat = fe.satiety;
+    for (int i = 0; i < 90; ++i) simStep(FRAME_MS / 1000.0);
+    check(M.pellets.empty() && M.fish[0].satiety > satEat, "能吃掉落在身上/身下的鱼食");
+    M.fish = saved;
+  }
 
   // 惊吓
   double x0 = M.fish[0].x;
@@ -514,8 +543,7 @@ static int runSelfTest(bool glyphMode) {
   check(bounds, "鱼坐标未逃逸");
   check(sane, "饥饿值在 0~100");
 
-  // 渲染：完整缸与纯净画面各画一帧。纯净画面必须「有鱼」且「明显更空」——
-  // 后者是回归断言：水草/沙床/HUD 只要漏画一层，覆盖率就会跳上去。
+  // 渲染：只画鱼（唯一模式）。必须「有鱼」——画面里至少有像素亮起来。
   relayout();
   auto litPixels = [&]() {
     int n = 0;
@@ -523,16 +551,9 @@ static int runSelfTest(bool glyphMode) {
       if ((g_fb.px[i] >> 24) & 0xFF) ++n;
     return n;
   };
-  M.minimal = false;
-  paint(g_fb);
-  int litFull = litPixels();
-  M.minimal = true;
   paint(g_fb);
   int litPure = litPixels();
-  check(g_fb.px != nullptr && litFull > 0, "完整场景可绘制");
-  check(litPure > 0, "纯净画面画得出鱼");
-  check(litPure * 2 < litFull, "纯净画面比完整场景空");
-  M.minimal = false;   // 复原，后面的用例仍按完整场景跑
+  check(g_fb.px != nullptr && litPure > 0, "纯净画面画得出鱼");
 
   printf("\n自检结果: %d 通过, %d 失败\n", pass, fail);
   return fail ? 1 : 0;
@@ -590,6 +611,10 @@ static int runStateTest() {
   winY = 456;
   int n0 = (int)M.fish.size();
   int plants0 = (int)M.plants.size();
+  // 模拟「配置改过、存档里还是旧鱼身」：把 body 改脏再存。读档后鱼身必须按品种表
+  // 重建，否则画面上显示的符号会和 species.json 对不上。
+  for (Fish& fi : M.fish)
+    for (int i = 0; i < fi.len; ++i) fi.body[i] = U'#';
   stateSave();
 
   simInit(false); // 只从存档恢复
@@ -601,6 +626,16 @@ static int runStateTest() {
   for (const Fish& f : M.fish) if (f.temper == T_SHY && std::fabs(f.satiety - 12.5) < 0.6) satOk = true;
   check(satOk, "最后加的那条鱼饱和度恢复");
   check((int)M.plants.size() == plants0, "水草恢复");
+  bool bodyOk = true;
+  for (const Fish& fi : M.fish) {
+    const SpeciesDef* sp = nullptr;
+    for (const SpeciesDef& s : SPECIES)
+      if ((int)s.temper == (int)fi.temper) { sp = &s; break; }
+    if (!sp || fi.len != std::max(2, std::min(12, sp->bodyLen))) { bodyOk = false; break; }
+    for (int i = 0; i < fi.len; ++i)
+      if (fi.body[i] != sp->body[i]) { bodyOk = false; break; }
+  }
+  check(bodyOk, "读档后鱼身按品种表重建");
 
   printf("\n存档往返: %d 通过, %d 失败\n", pass, fail);
   DeleteFileW(tmpState.c_str());
@@ -886,12 +921,12 @@ static int runGlyphSheet2(const wchar_t* path) {
       f.temper = T_CLOWN;
       f.paint = PAINT_CLOWN;
       f.len = lens[r];
-      // body 是「尾 → 头」：0 尾尖、len-1 头；倒数第二是眼，1 是尾叉
-      f.body[0] = U'>';
-      f.body[f.len - 1] = U'>';
-      for (int k = 1; k < f.len - 1; ++k) f.body[k] = U'(';
-      if (f.len >= 3) f.body[1] = f.len == 3 ? U'\u00B0' : U'<';
-      if (f.len >= 4) f.body[f.len - 2] = U'\u00B0';
+      // body 是「头 → 尾」且按朝左写：0 头、1 眼、末 2 位尾
+      f.body[0] = U'<';
+      for (int k = 1; k < f.len - 1; ++k) f.body[k] = U')';
+      if (f.len >= 2) f.body[1] = U'\u00B0';       // 眼睛紧挨鱼头
+      f.body[f.len - 1] = U'<';                    // 尾尖
+      if (f.len >= 4) f.body[f.len - 2] = U'>';    // 尾叉
       for (int k = 0; k < f.len; ++k) f.idCol[k] = 0xff8a1f;
       f.x = c == 0 ? 7 : 32;
       f.y = 3.0 + r * 3.6;
@@ -1116,6 +1151,11 @@ int main() {
 
   enableDpiAware();
   simInit(false); // 会尝试读存档
+  // 首次启动（无存档）时按系统 DPI 自动选尺寸档；用户手动切过的会写入存档，不会被覆盖
+  if (winX == INT32_MIN && M.sizeIdx == 1) {
+    int autoSz = autoSizeForDpi();
+    if (autoSz != M.sizeIdx) M.sizeIdx = autoSz;
+  }
   relayout();
   if (!createWindow()) return 1;
 

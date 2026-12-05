@@ -84,14 +84,20 @@ constexpr int HEART_CAP = 12;
 constexpr double SLEEP_WEIGHT[4] = {0.8, 1.8, 2.2, 1.2}; // 按 Temper 索引
 
 // ---------------------------------------------------------------- 生物数据
+// 品种定义：外观 + 性格参数一体化。新增品种不需要改 Temper 枚举。
 struct SpeciesDef {
-  const char* key;
-  double base, greed;
-  u32 color;
-  const char32_t* body; // 默认 body
-  int bodyLen;
+  const char* key;          // 品种 ID（JSON 里的 name）
+  double base, greed;       // 游速、贪吃系数
+  u32 color;                // 体色 #rrggbb
+  char32_t body[12];        // 鱼身字符序列（第 1 个 = 鱼头，第 2 个 = 鱼眼，最后 2 个 = 鱼尾）
+  int bodyLen;              // 体长（字符数）
+  int temper;               // 性格索引（0=shy 1=still 2=calm 3=clown）
+  double sleepWeight;       // 状态机里睡眠的权重
+  double petDwell;          // 抚摸所需停留时间（秒）
+  double petHeartGap;       // 两次爱心间隔（秒）
 };
-extern const SpeciesDef SPECIES[4];
+extern std::vector<SpeciesDef> SPECIES;
+void initDefaultSpecies();   // 确保 SPECIES 有内置默认值（首次初始化用）
 
 struct BodySize { int foodMin, foodMax; double sleepK, dropK, glowK, waterK; };
 BodySize bodySizeFor(int len);
@@ -105,7 +111,7 @@ struct Fish {
   Temper temper = T_CLOWN;
   Paint paint = PAINT_CLOWN;
   int len = 0;
-  char32_t body[12] = {};
+  char32_t body[12] = {}; // 「头 → 尾」：0 头、1 眼、2 鳃、末 2 位尾；按朝左书写（<O)))><）
   u32 idCol[12] = {}; // 身份色，出生定死（跟 JS fishLookColor 一致）
   double x = 0, y = 0;
   int dir = 1;
@@ -254,7 +260,10 @@ double lowestSat();
 void simInit(bool fresh);
 void simSeed(unsigned s);   // 固定随机种子（截图/回放用）
 void simStep(double dt);
+int loadSpeciesFromJson();  // 从 %APPDATA%\species.json 加载品种表（首次启动生成模板）
 void addFish(int temperOrMinus1, double satiety);
+// 按品种表下标出生（不随机、不出变体），初始化时用来保证品种不重复
+void addFishSpecies(int idx, double satiety);
 void spawnPellet(double x, double y);
 void spawnBubble(double x, double y);
 void clickAt(double col, double row);   // 格坐标
@@ -277,6 +286,10 @@ void stepCrab(double dt);
 
 // 渲染用：把一条鱼展开成「每列字形 + 每列纵向偏移（行）」，绘制与辉光共用同一份结果
 int fishRender(const Fish& f, char32_t* out, int* dr);
+// 屏幕格 i（左→右）对应的 body 下标（body[] 为「头 → 尾」），配色用
+int fishCellBodyIdx(const Fish& f, int i);
+// 字符的左右镜像（<↔>、(↔)、[↔]、/↔\）。鱼身按「朝左」书写，朝右时逐字镜像
+char32_t mirrorFishChar(char32_t c);
 
 // ---------------------------------------------------------------- 像素鱼（连续脊椎 + 扫掠填充）
 // 与字符渲染共用同一份运动状态，只换身体的表示方式，切换开关不改变行为。
@@ -364,7 +377,7 @@ void fbMaskXform(FrameBuffer& fb, const uint8_t* a, int w, int h, double mcx, do
 // ---------------------------------------------------------------- 菜单与覆盖层
 enum MenuId {
   MI_STATUS = 0, MI_FEED, MI_ADD, MI_REMOVE, MI_FRESH, MI_PLANTS,
-  MI_SIZE, MI_THEME, MI_SCANLINE, MI_MINIMAL, MI_PIXELFISH, MI_GLYPHMOTION, MI_TOP, MI_HELP, MI_QUIT, MI_COUNT
+  MI_SIZE, MI_THEME, MI_SCANLINE, MI_PIXELFISH, MI_GLYPHMOTION, MI_TOP, MI_HELP, MI_QUIT, MI_COUNT
 };
 struct MenuState {
   bool open = false;

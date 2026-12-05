@@ -218,7 +218,7 @@ static void composeFish() {
     // 也不进网格（否则会和带旋转/缩放的版本重叠成双影）。
     bool bodyInGrid = !M.pixelFish && !M.glyphMotion;
     if (bodyInGrid) {
-      for (int i = 0; i < n; ++i) put(c0 + i, r0 + dr[i], body[i], fishCharColor(f, i));
+      for (int i = 0; i < n; ++i) put(c0 + i, r0 + dr[i], body[i], fishCharColor(f, fishCellBodyIdx(f, i)));
     }
     if (asleep) put(c0 + n + 1, r0 - 1, ((int)(M.t * 0.8) % 2 == 0) ? U'z' : U'Z', 0x2f8e89);
     if (f.emote && f.emoteLife > 0) {
@@ -334,8 +334,9 @@ static u32 pixelBase(const Fish& f, double s) {
     if (s < 0.05) c = 0xff9a3f;
   } else {
     // 按体轴平滑插值：直接取第 i 格会在连续身体上留下一条条色带（彩虹鱼尤其明显）
+    // body 是「头 → 尾」，s 的 0 端也是吻端，所以下标从 s 正向取
     int n = std::max(1, f.len);
-    double fi = (1.0 - s) * (n - 1);
+    double fi = s * (n - 1);
     int i0 = (int)std::floor(fi);
     int i1 = std::min(n - 1, i0 + 1);
     u32 c0 = fishLookColor(f, std::max(0, std::min(11, i0)));
@@ -633,7 +634,7 @@ static void drawGlow(FrameBuffer& fb) {
     for (int i = 0; i < n; ++i) {
       const Glow* g = at->glow(body[i], R);
       if (!g) continue;
-      u32 col = burst > 0 ? 0xfff0b8 : fishCharColor(f, i);
+      u32 col = burst > 0 ? 0xfff0b8 : fishCharColor(f, fishCellBodyIdx(f, i));
       int bx = L.pad + (c0 + i) * L.cellW - g->r;
       int by = L.pad + (r0 + dr[i]) * L.cellH - g->r;
       fbAddMask(fb, bx, by, *g, col, burst > 0 ? 0.50 : 0.32);
@@ -707,7 +708,7 @@ static void drawFishSpritePure(FrameBuffer& fb) {
       int gx = L.pad + (c0 + i) * L.cellW;
       int gy = L.pad + (r0 + dr[i]) * L.cellH;
       fbGlyph(fb, gx, gy + 1, *g, 0x02080b, 0.80);   // 纯净画面：描边压得更实（见 glyphfish.cpp）
-      fbGlyph(fb, gx, gy, *g, fishCharColor(f, i), 1.0);
+      fbGlyph(fb, gx, gy, *g, fishCharColor(f, fishCellBodyIdx(f, i)), 1.0);
     }
   }
 }
@@ -831,43 +832,17 @@ void paint(FrameBuffer& fb) {
   QueryPerformanceCounter((LARGE_INTEGER*)&t0);
   fbClear(fb);
 
-  if (M.minimal) {
-    // 纯净画面：画布透明，只画鱼（+ 鱼吐的泡 + 落下的鱼食）。
-    // 深色主题才铺那块暗色玻璃板，透明主题就真的是全透明贴在壁纸上。
-    if (M.dark && ensureBackdrop(fb.w, fb.h, true)) {
-      for (int y = 0; y < fb.h; ++y)
-        memcpy(fb.px + (size_t)y * fb.w, g_bg.px + (size_t)y * g_bg.w, (size_t)fb.w * 4);
-    }
-    drawPureScene(fb);
-    drawOverlay(fb);
-    if (M.scanline) scanlinePass(fb);
-  } else {
-    // 静态背景（含沙床）一次拷贝即可；沙床在字符层之下，视觉与原版等价
-    if (ensureBackdrop(fb.w, fb.h, false)) {
-      for (int y = 0; y < fb.h; ++y)
-        memcpy(fb.px + (size_t)y * fb.w, g_bg.px + (size_t)y * g_bg.w, (size_t)fb.w * 4);
-    } else {
-      drawBackdrop(fb);
-      drawSand(fb);
-    }
-    compose();
-    drawGlow(fb);
-    drawGridInto(fb, 0);   // 背景层字符（水面/浮尘/远草/鱼食/远气泡）
-    if (M.pixelFish) {
-      // 像素鱼夹在两层字符之间：先辉光后身体，再让前景水草压上来
-      drawPixelFishGlow(fb);
-      for (const Fish& f : M.fish) drawPixelFish(fb, f);
-    } else if (M.glyphMotion) {
-      // 符号鱼同理，只是身体由「逐字等比缩放 + 旋转」拼出来
-      drawGlyphFishGlow(fb);
-      for (const Fish& f : M.fish) drawGlyphFish(fb, f);
-    }
-    drawGridInto(fb, 1);   // 前景层字符（近草/近气泡/爱心/螃蟹/HUD）
-    drawFrameInto(fb); // 最后画边框：鱼游出缸时从框线后面消失
-    drawOverlay(fb);   // 菜单/手册/状态面板画在最上层
-
-    if (M.scanline) scanlinePass(fb);
+  // 唯一画面：画布透明，只画鱼（+ 鱼吐的泡 + 落下的鱼食 + 摸鱼出的爱心）。
+  // 布景（水面/水草/沙床/气泡气石/螃蟹/边框/HUD）已全部移除——
+  // 交互反馈（鱼食/气泡/爱心）保留，但不绘制任何缸体装饰。
+  // 深色主题才铺那块暗色玻璃板，透明主题就真的是全透明贴在壁纸上。
+  if (M.dark && ensureBackdrop(fb.w, fb.h, true)) {
+    for (int y = 0; y < fb.h; ++y)
+      memcpy(fb.px + (size_t)y * fb.w, g_bg.px + (size_t)y * g_bg.w, (size_t)fb.w * 4);
   }
+  drawPureScene(fb);
+  drawOverlay(fb);
+  if (M.scanline) scanlinePass(fb);
 
   LONGLONG t1 = 0;
   QueryPerformanceCounter((LARGE_INTEGER*)&t1);

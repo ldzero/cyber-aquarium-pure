@@ -15,20 +15,31 @@ static int nextId() {
   }
 }
 
-void addFish(int temper, double satiety) {
-  if ((int)M.fish.size() >= 8) return;
-  int t = temper;
-  if (t < 0) t = 1 + (int)rndi(0, 2); // shy / still / calm
+// 按品种生成一条鱼并放进缸里。allowVariant=false 时不做随机变体，
+// 用于「按配置逐个出生」，保证开局看到的确实是配置里的那几条。
+static void spawnFishFrom(const SpeciesDef& sp, double satiety, bool allowVariant) {
+  int t = (int)sp.temper;
   if (t > 3) t = 3;
   Fish f;
   f.temper = (Temper)t;
-  const SpeciesDef& sp = SPECIES[t];
   f.base = sp.base;
   f.greed = sp.greed * rnd(0.92, 1.12);
   f.len = sp.bodyLen;
   for (int i = 0; i < f.len; ++i) f.body[i] = sp.body[i];
-  if (t == T_CALM && rnd(0, 1) < 0.4) {
-    const char32_t curl[] = U"><@((>";
+  // 调试输出：打印鱼的实际字形到文件
+  {
+    FILE* dbg = fopen("debug-fish.txt", "a");
+    if (dbg) {
+      char line[128];
+      int off = wsprintfA(line, "temper=%d name=%s bodyLen=%d body=", t, sp.key, f.len);
+      for (int i = 0; i < f.len && i < 10; ++i) off += wsprintfA(line + off, "%C", (unsigned)f.body[i]);
+      wsprintfA(line + off, "\n");
+      fputs(line, dbg);
+      fclose(dbg);
+    }
+  }
+  if (allowVariant && t == T_CALM && rnd(0, 1) < 0.4) {
+    const char32_t curl[] = U"<))@><";
     f.len = 6;
     for (int i = 0; i < 6; ++i) f.body[i] = curl[i];
   }
@@ -49,12 +60,13 @@ void addFish(int temper, double satiety) {
   f.effortT = rnd(0.4, 1.2);
 
   // 身份配色（出生定死）：小丑鱼条纹 / 双色 / 彩虹 / 单色
+  // 色表是按「尾 → 头」排的，而 body[] 现在是「头 → 尾」，所以索引要反过来取
   static const u32 CLOWN_BANDS[7] = {0xff2d00, 0xffe9a8, 0xff5a00, 0xff7a00, 0xffe9a8, 0x240800, 0xff8a1f};
   static const u32 RAIN[5] = {0x6ef9ff, 0x8affd0, 0xffe28a, 0xff8ada, 0xb7a4ff};
   static const u32 ACC[5] = {0xff8ada, 0xffe28a, 0x8affd0, 0xb7a4ff, 0xff9f6e};
   if (t == T_CLOWN) {
     f.paint = PAINT_CLOWN;
-    for (int i = 0; i < f.len; ++i) f.idCol[i] = CLOWN_BANDS[std::min(6, i)];
+    for (int i = 0; i < f.len; ++i) f.idCol[i] = CLOWN_BANDS[std::min(6, f.len - 1 - i)];
   } else {
     double r = rnd(0, 1);
     if (r < 0.4) {
@@ -64,14 +76,41 @@ void addFish(int temper, double satiety) {
     } else if (r < 0.7) {
       f.paint = PAINT_DUO;
       u32 acc = ACC[rndi(0, 4)];
-      for (int i = 0; i < f.len; ++i) f.idCol[i] = (i == 0 || i == f.len - 1) ? acc : SPECIES[t].color;
+      for (int i = 0; i < f.len; ++i) f.idCol[i] = (i == 0 || i == f.len - 1) ? acc : sp.color;
     } else {
       f.paint = PAINT_RAINBOW;
       int hue = rndi(0, 4);
-      for (int i = 0; i < f.len; ++i) f.idCol[i] = RAIN[(hue + i) % 5];
+      for (int i = 0; i < f.len; ++i) f.idCol[i] = RAIN[(hue + (f.len - 1 - i)) % 5];
     }
   }
   M.fish.push_back(f);
+}
+
+// 按品种表下标指定出生，用于初始化时保证品种不重复
+void addFishSpecies(int idx, double satiety) {
+  if ((int)M.fish.size() >= 8 || SPECIES.empty()) return;
+  int i = idx < 0 ? 0 : (idx >= (int)SPECIES.size() ? (int)SPECIES.size() - 1 : idx);
+  spawnFishFrom(SPECIES[i], satiety, false);
+}
+
+void addFish(int temper, double satiety) {
+  if ((int)M.fish.size() >= 8) return;
+  int t = temper;
+  const SpeciesDef* sp = nullptr;
+  if (t < 0) {
+    // -1 = 随机任一种。早先只在 1..3 里抽，配置里 temper 为 0 的品种永远出不来
+    sp = &SPECIES[rndi(0, (int)SPECIES.size() - 1)];
+    t = (int)sp->temper;
+  }
+  if (t > 3) t = 3;
+  // 按 temper 字段匹配品种
+  if (!sp) {
+    for (const SpeciesDef& s : SPECIES) {
+      if (s.temper == t) { sp = &s; break; }
+    }
+  }
+  if (!sp) sp = &SPECIES[std::min((int)t, (int)SPECIES.size() - 1)];
+  spawnFishFrom(*sp, satiety, true);
 }
 
 // ---------------------------------------------------------------- 查询
@@ -84,35 +123,54 @@ Fish* fishAt(int col, int row) {
   return nullptr;
 }
 
+// 字符左右镜像：body 按「朝左」书写（<O)))><），朝右时逐字换反向字符
+char32_t mirrorFishChar(char32_t c) {
+  switch (c) {
+    case U'<': return U'>';
+    case U'>': return U'<';
+    case U'(': return U')';
+    case U')': return U'(';
+    case U'[': return U']';
+    case U']': return U'[';
+    case U'/': return U'\\';
+    case U'\\': return U'/';
+    default: return c;
+  }
+}
+
 // 把一条鱼展开成「每列字形 + 每列纵向偏移（行）」：绘制与辉光必须用同一份，
 // 否则辉光会和字形错位。offsets 让整串字不再钉死在一条水平线上——尾巴会摆。
+// body[] 是「头 → 尾」，且按朝左画；朝左时按原样落格，朝右时反向取字并镜像。
 int fishRender(const Fish& f, char32_t* out, int* dr) {
   int n = f.len;
   for (int i = 0; i < n; ++i) {
-    char32_t ch;
-    if (f.dir < 0) {
-      ch = f.body[n - 1 - i];
-      if (ch == U'<') ch = U'>';
-      else if (ch == U'>') ch = U'<';
-      else if (ch == U'(') ch = U')';
-      else if (ch == U')') ch = U'(';
-    } else {
-      ch = f.body[i];
-    }
+    char32_t ch = f.body[fishCellBodyIdx(f, i)];
+    if (f.dir > 0) ch = mirrorFishChar(ch);
     out[i] = ch;
-    // i=0 是尾、i=n-1 是头：摆幅按幂次衰减，头部恒为 0
-    // pow 3.2 让偏移几乎只落在最后那一个「尾鳍」字符上：整条鱼还是一整串，
-    // 只有尾巴在甩；否则尾鳍会把 `><` 上下拆开，鱼就散架了
-    double k = 1.0 - i / (double)std::max(1, n - 1);
+    // 摆尾从尾端往头衰减：fromTail=0 是尾尖，摆幅最大；头部恒为 0。
+    // 尾端在屏幕的哪一侧由朝向决定，所以先换算成「离尾尖几格」
+    int fromTail = f.dir < 0 ? (n - 1 - i) : i;
+    double k = 1.0 - fromTail / (double)std::max(1, n - 1);
     double amp = f.wag * std::pow(k, 3.2);
-    dr[i] = (int)std::lround(std::sin(f.tailPhase - i * 0.85) * amp);
+    dr[i] = (int)std::lround(std::sin(f.tailPhase - fromTail * 0.85) * amp);
   }
   return n;
 }
 
+// 屏幕格 i（左→右）对应 body[] 的下标。配色要跟字符走，所以单独抽出来给绘制层共用。
+int fishCellBodyIdx(const Fish& f, int i) {
+  return f.dir < 0 ? i : f.len - 1 - i;
+}
+
 // ---------------------------------------------------------------- 行为
 static void pickMode(Fish& f) {
-  double w[4] = {5, 3, 2, SLEEP_WEIGHT[f.temper]};
+  // 按 temper 字段匹配品种
+  const SpeciesDef* sp = nullptr;
+  for (const SpeciesDef& s : SPECIES) {
+    if (s.temper == f.temper) { sp = &s; break; }
+  }
+  if (!sp) sp = &SPECIES[std::min((int)f.temper, (int)SPECIES.size() - 1)];
+  double w[4] = {5, 3, 2, sp->sleepWeight};
   double total = w[0] + w[1] + w[2] + w[3];
   double r = rnd(0, total);
   int idx = 0;
@@ -143,7 +201,11 @@ static void eat(Fish& f, Pellet& p) {
   BodySize bs = bodySizeFor(f.len);
   f.satiety = clampd(f.satiety + rnd(bs.foodMin, bs.foodMax), 0, 100);
   f.restT = (f.satiety > 99) ? rnd(DIGEST_MIN, DIGEST_MAX) : rnd(0.7, 1.6);
-  f.gGulp = 0.05; // 符号鱼：从喉部往下滑的包块
+  // 咬住这一口：嘴张满（随后 glyphFishStep 会让它合上），体节咀嚼几下，
+  // 食物从喉部开始往下滑。三件事拼起来才是「吃」，只把粒子删掉读不出来。
+  f.gMouth = 1.0;
+  f.gChew = 0.12;
+  f.gGulp = 0.02;
   (void)p;
 }
 
@@ -351,30 +413,48 @@ void stepFish(Fish& f, double dt) {
 
   // 追食
   if (f.satiety < APPETITE_FULL && f.restT <= 0) {
+    const double cx = f.x + f.len * 0.5;
     Pellet* best = nullptr;
     double bestD = 1e9;
     for (Pellet& p : M.pellets) {
-      double d = std::fabs(p.x - (f.x + f.len / 2.0)) + std::fabs(p.y - f.y) * 0.6;
+      double d = std::fabs(p.x - cx) + std::fabs(p.y - f.y) * 0.6;
       double range = tier >= 2 ? 22 : (tier == 1 ? 14 : (f.satiety > 70 ? 5 : 9));
       if (d < range && d < bestD) { bestD = d; best = &p; }
     }
     if (best) {
       f.mode = F_CRUISE;
-      double mouth = f.x + (f.dir > 0 ? f.len : 0);
-      double dx = best->x - mouth, dy = best->y - f.y;
-      double dd = std::sqrt(dx * dx + dy * dy);
+      // 朝向只由「食物在身体中心哪一侧」决定，并留 0.5 格回差。
+      // 旧写法拿嘴的位置算方向、又拿嘴算位移：鱼和食物一水平重合，嘴就随朝向
+      // 左右跳，dx 每帧变号，鱼原地抖着永远咬不到 —— 这是「吃不到食物」的根因。
+      if (std::fabs(best->x - cx) > 0.5) f.dir = best->x > cx ? 1 : -1;
+
+      const int pid = best->id; // 先留住 id：remove_if 会搬动元素，吃完再读 best 是野指针
+      const double headX = f.x + (f.dir > 0 ? f.len - 1.0 : 0.0);
+      const double bite = std::hypot(best->x - headX, best->y - f.y);
+      const double ahead = (best->x - headX) * f.dir; // > 0：食物在头的正前方
       double sp = f.base * CHASE_SPEED[tier] * FISH_SPEED;
-      if (dd > 0.001) {
-        f.x += dx / dd * sp * dt;
-        f.y += dy / dd * sp * dt * 0.8;
-      }
-      f.dir = dx >= 0 ? 1 : -1;
-      if (dd < 1.1) {
+
+      // 到嘴边，或食物已经压在头这一侧的身体上（竖直方向也贴住了）就直接咬
+      if (bite <= 0.95 || (ahead <= 0 && std::fabs(best->y - f.y) <= 0.9)) {
         eat(f, *best);
         M.pellets.erase(std::remove_if(M.pellets.begin(), M.pellets.end(),
-                                       [&](const Pellet& p) { return p.id == best->id; }),
+                                       [pid](const Pellet& p) { return p.id == pid; }),
                         M.pellets.end());
-        spawnBubble(f.x + f.len / 2.0, f.y - 0.2);
+        spawnBubble(headX, f.y - 0.2);
+      } else if (ahead <= 0) {
+        // 食物在身体上方：别横向倒车，只上下贴过去，像低头叼一口
+        f.y += (best->y > f.y ? 1 : -1) * sp * 0.85 * dt;
+      } else {
+        // 食物在前方：把头对准它；最后一小段明显蹿一下，读成「咬」而不是「蹭」
+        if (bite < 3.2) sp *= 1.45;
+        const double tx = best->x - (f.dir > 0 ? f.len - 1.0 : 0.0);
+        double dx = tx - f.x, dy = best->y - f.y;
+        double dd = std::sqrt(dx * dx + dy * dy);
+        if (dd > 0.001) {
+          double stepLen = std::min(sp * dt, dd); // 不越过目标点，避免来回过冲
+          f.x += dx / dd * stepLen;
+          f.y += dy / dd * stepLen * (dd < 2.0 ? 1.0 : 0.78);
+        }
       }
       f.x = clampd(f.x, 0, COLS - f.len);
       f.y = clampd(f.y, WATER_TOP + 1.2, WATER_BOTTOM - 0.2);
