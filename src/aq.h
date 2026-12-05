@@ -269,6 +269,11 @@ void seedVents();
 Fish* fishAt(int col, int row);
 bool crabAt(int col, int row);
 bool teasingCrab();
+double crabCX();            // 螃蟹几何中心（格坐标）
+
+// 模块内部接口（拆分后跨文件用，不对外）
+void stepFish(Fish& f, double dt);
+void stepCrab(double dt);
 
 // 渲染用：把一条鱼展开成「每列字形 + 每列纵向偏移（行）」，绘制与辉光共用同一份结果
 int fishRender(const Fish& f, char32_t* out, int* dr);
@@ -338,6 +343,8 @@ int textWidth(const std::u32string& s, Atlas& at);
 
 // 渲染
 void paint(FrameBuffer& fb);
+void blendOver(u32& dst, u32 c, int A);   // 帧缓冲原语层暴露（fb.cpp），draw.cpp 扫描线用
+void blendAdd(u32& dst, u32 c, int A);
 void drawPixelFish(FrameBuffer& fb, const Fish& f);
 void drawPixelFishGlow(FrameBuffer& fb);
 // 符号鱼（字形 + 逐字变换）：动作算法与像素鱼共用同一份 Fish 状态
