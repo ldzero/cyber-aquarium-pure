@@ -32,6 +32,9 @@ build/
 *.exe
 *.bmp
 
+# 本地 GitHub CLI 配置（含登录凭据，绝不入库）
+.gh-config/
+
 # 预览图产物（脚本可复现，不进仓库）
 bench/out/
 preview/out/
