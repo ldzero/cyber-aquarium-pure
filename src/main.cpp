@@ -504,6 +504,38 @@ static int runSelfTest(bool glyphMode) {
   for (int i = 0; i < 12; ++i) simStep(FRAME_MS / 1000.0);
   check(std::fabs(M.fish[0].x - x0) > 1.0, "受惊后位移");
 
+  // 炸群：惊吓要传染给附近同伴（延迟一小会儿再炸）
+  if (M.fish.size() >= 2) {
+    for (Fish& fi : M.fish) { fi.scare = 0; fi.scareDelay = 0; fi.scareDir = 0; fi.scareDirY = 0; }
+    Fish& a = M.fish[0];
+    Fish& b = M.fish[1];
+    a.x = 20; a.y = 10; a.mode = F_CRUISE; a.modeT = 3;
+    b.x = 25; b.y = 10.5; b.mode = F_CRUISE; b.modeT = 3;
+    M.cursor.inside = false;
+    scareFish(a);
+    bool queued = b.scareDelay > 0;
+    for (int i = 0; i < 8; ++i) simStep(FRAME_MS / 1000.0);
+    check(queued && (b.scare > 0 || b.scareDelay > 0), "受惊会传染给附近同伴");
+  }
+
+  // 软分离：完全重叠的两条鱼会被上下推开，不再穿模
+  if (M.fish.size() >= 2) {
+    M.pellets.clear(); // 避免追食把鱼带走，干扰这条断言
+    Fish& a = M.fish[0];
+    Fish& b = M.fish[1];
+    for (Fish& fi : M.fish) {
+      fi.scare = 0; fi.scareDelay = 0; fi.petT = 0; fi.bumpT = 0;
+      fi.falling = false; fi.returning = false;
+    }
+    a.x = 20; a.y = 10; a.mode = F_IDLE; a.modeT = 5;
+    b.x = 22; b.y = 10; b.mode = F_IDLE; b.modeT = 5;
+    M.cursor.inside = false;
+    double d0 = std::fabs(a.y - b.y) + std::fabs(a.x - b.x);
+    for (int i = 0; i < 10; ++i) simStep(FRAME_MS / 1000.0);
+    double d1 = std::fabs(M.fish[0].y - M.fish[1].y) + std::fabs(M.fish[0].x - M.fish[1].x);
+    check(d1 > d0 + 0.8, "重叠的鱼会被软分离推开");
+  }
+
   // 夹人
   pinchCrab();
   check(M.crab.pinch > 0 && M.crab.mode == C_FLEE, "点螃蟹夹人逃跑");
@@ -967,9 +999,9 @@ static int runGlyphShot(const wchar_t* path, double seconds, bool oldStyle, bool
     }
   }
   if (eat && !M.fish.empty()) {
-    // 鱼食丢在第 2 条鱼正前方，看它追过去、张口、吞咽包块往下滑
+    // 鱼食丢在第一条鱼正前方几格，留出追、张口、咬、吞咽的完整时序
     const Fish& f1 = M.fish[0];
-    spawnPellet(f1.x + f1.len * 0.5 + f1.dir * 3.0, f1.y - 0.5);
+    spawnPellet(f1.x + f1.len * 0.5 + f1.dir * 6.0, f1.y - 0.8);
   }
   double t = 0;
   while (t < seconds) {

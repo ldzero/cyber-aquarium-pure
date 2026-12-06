@@ -235,20 +235,44 @@ static void stepWater(double dt) {
 }
 
 // ---------------------------------------------------------------- 碰撞 / 抚摸
-// 碰撞：鱼×鱼、鱼×蟹，各自错开
+// 碰撞：鱼×鱼做确定性软分离（重叠越深推得越快），鱼×蟹保留一下小反应。
+// 旧写法是「随机触发 + 只改 y」，两条鱼会长时间叠在一起穿模，撞上也几乎看不出来。
 static void stepBumps(double dt) {
   for (size_t i = 0; i < M.fish.size(); ++i) {
     for (size_t j = i + 1; j < M.fish.size(); ++j) {
       Fish& a = M.fish[i];
       Fish& b = M.fish[j];
-      if (a.mode == F_SLEEP || b.mode == F_SLEEP || a.bumpT > 0 || b.bumpT > 0) continue;
-      double acx = a.x + a.len / 2.0, bcx = b.x + b.len / 2.0;
-      if (std::fabs(acx - bcx) > 3.0) continue;
-      if (std::fabs(a.y - b.y) > 1.0) continue;
-      if (rnd(0, 1) > dt * 5) continue;
-      a.bumpT = 0.55; a.bumpDir = a.y >= b.y ? 1 : -1;
-      b.bumpT = 0.55; b.bumpDir = -a.bumpDir;
+      if (a.falling || b.falling || a.returning || b.returning) continue;
+      const bool as = a.mode == F_SLEEP, bs = b.mode == F_SLEEP;
+      if (as && bs) continue;
+      const double acx = a.x + a.len * 0.5, bcx = b.x + b.len * 0.5;
+      const double dx = bcx - acx, dy = b.y - a.y;
+      // 「不重叠」的判定范围：水平各让 0.62 个体长，竖直 1.15 行
+      const double minX = std::max(0.5, (a.len + b.len) * 0.5 * 0.62);
+      const double minY = 1.15;
+      if (std::fabs(dx) >= minX || std::fabs(dy) >= minY) continue;
+      double w = (1.0 - std::fabs(dx) / minX) * (1.0 - std::fabs(dy) / minY);
+      double push = w * 2.6 * dt;
+      double sx = dx >= 0 ? 1 : -1;
+      double sy = dy >= 0 ? 1 : -1;
+      // 鱼是横条，主要从上下错开；水平只让一点，避免看起来像被横着怼
+      if (as) {                 // 睡着的当固定物，只推醒着的那条
+        b.y += sy * push;
+        b.x += sx * push * 0.35;
+      } else if (bs) {
+        a.y -= sy * push;
+        a.x -= sx * push * 0.35;
+      } else {
+        a.y -= sy * push;
+        b.y += sy * push;
+        a.x -= sx * push * 0.35;
+        b.x += sx * push * 0.35;
+      }
     }
+  }
+  for (Fish& f : M.fish) {
+    f.x = clampd(f.x, 0, COLS - f.len);
+    f.y = clampd(f.y, WATER_TOP + 1.2, WATER_BOTTOM - 0.2);
   }
   for (Fish& f : M.fish) {
     if (f.mode == F_SLEEP || f.bumpT > 0) continue;

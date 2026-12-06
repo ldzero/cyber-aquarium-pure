@@ -120,6 +120,9 @@ struct Fish {
   FishMode mode = F_CRUISE;
   double modeT = 3, think = 0, seed = 0;
   double scare = 0, bumpT = 0, bumpDir = 1;
+  // 受惊传染：邻近同伴延迟一小段时间才炸开；方向背离被吓的那条鱼
+  double scareDelay = 0;
+  int scareDir = 0, scareDirY = 0;
   double petT = 0, petCool = 0, trail = 0, glowT = 0;
   bool falling = false, returning = false;
   double dropVy = 0, dropY = 0, scatterDir = 1, outT = 0;

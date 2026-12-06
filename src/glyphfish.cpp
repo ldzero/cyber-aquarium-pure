@@ -138,9 +138,30 @@ int buildPoses(const Fish& f, Pose* out) {
     char32_t raw = f.body[bodyIdx];
     char32_t ch = g.face > 0 ? mirrorFishChar(raw) : raw;
     int role = roleOf(k, n);
+    char32_t baseCh = ch;
+    // 张口时把鱼头 '<' 换成 '≤'：下面那根横杠就是下颌。横杠和头是同一套字形的
+    // 笔画，粗细、宽度天然一致，位置也自动对齐在头的正下方，不用再摆一件挂件。
+    // 咀嚼期间（gChew）保持张开，避免嘴的小幅开合让头和 ≤ 来回闪。
+    if (role == GR_HEAD && (f.gMouth > 0.32 || f.gChew > 0.01)) {
+      if (ch == U'<') ch = U'≤';
+      else if (ch == U'>') ch = U'≥';
+    }
 
     const Glyph* gl = at->get(ch);
     double inkH = gl ? std::max(1, gl->ih) : 1;
+    // 换字后 '≤' 的墨迹框比 '<' 高（多了一根横杠），而绘制是按墨迹框等比缩放、
+    // 以墨迹中心对位的；直接换会让 '<' 那一半在换的瞬间缩小并上跳。所以缩放基准
+    // 仍用原来的 '<'，再把两套墨迹中心的差按当前缩放补回去：'<' 不动，只多出
+    // 一根往下张开的横杠。
+    double jdx = 0, jdy = 0;
+    if (ch != baseCh) {
+      const Glyph* gb = at->get(baseCh);
+      if (gb) {
+        inkH = std::max(1, gb->ih);
+        jdx = (gl->ix + gl->iw * 0.5) - (gb->ix + gb->iw * 0.5);
+        jdy = (gl->iy + gl->ih * 0.5) - (gb->iy + gb->ih * 0.5);
+      }
+    }
 
     // 头在 -L/2、尾在 +L/2；g.vk 负责转身时的横向压缩
     double x = g.cx - g.face * (arc[k] - g.len * 0.5) * g.vk;
@@ -155,11 +176,17 @@ int buildPoses(const Fish& f, Pose* out) {
 
     double m = f.gMouth;
     if (role == GR_HEAD) {
-      // 张口 = 整颗头等比涨大 + 下颌下坠（不拉伸，比例不变）
-      s *= 1 + 0.22 * m;
+      // 张口 = 整颗头等比涨大 + 往前探（下颌开合由 '≤' 那根横杠表达）。
+      // 方向：头在鱼体最前面，往前探是 +face（朝左时 face=-1，即往 -x 走）。
+      // 早先这里写反了，头一张嘴就往后缩、退进鱼眼里，看起来头和眼糊成一坨。
+      s *= 1 + 0.16 * m;
       rot += g.face * 0.14 * m;
-      x -= g.face * g.cellH * 0.38 * m;
-      y += g.cellH * 0.10 * m;
+      x += g.face * g.cellH * 0.30 * m;
+      y += g.cellH * 0.06 * m;
+      // 换字补偿（墨迹中心差）：按当前旋转/缩放折到屏幕向量上
+      double cr = std::cos(rot), sr = std::sin(rot);
+      x += (jdx * cr - jdy * sr) * s;
+      y += (jdx * sr + jdy * cr) * s;
     } else if (role == GR_EYE) {
       // 眨眼 = 整颗眼等比缩到几乎看不见
       s *= 1 - 0.86 * f.gBlink;

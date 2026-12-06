@@ -190,11 +190,28 @@ static void pickMode(Fish& f) {
 }
 
 void scareFish(Fish& f) {
+  double cx = f.x + f.len * 0.5;
+  // 先掉头：朝远离惊吓点的方向冲，否则会迎着点击方向蹿一下
+  if (M.cursor.inside && std::fabs(M.cursor.x - cx) > 0.5)
+    f.dir = M.cursor.x > cx ? -1 : 1;
   f.scare = 1.1;
+  f.scareDirY = 0;
   f.satiety = clampd(f.satiety - SAT_SCARE_COST, 0, 100);
   f.mode = F_CRUISE;
   f.modeT = std::max(f.modeT, 1.0);
   M.scares++;
+
+  // 炸群：附近同伴按距离延迟受惊，越远反应越慢，方向背离这条鱼。
+  // 只有一条鱼被吓的话，看起来像「点了一只模型」；整群先后窜开才像一缸活鱼。
+  for (Fish& o : M.fish) {
+    if (&o == &f || o.scare > 0 || o.scareDelay > 0) continue;
+    double ox = o.x + o.len * 0.5;
+    double d = std::hypot(ox - cx, o.y - f.y);
+    if (d > 9.0) continue;
+    o.scareDelay = 0.06 + (d / 9.0) * 0.22 + rnd(0, 0.06);
+    o.scareDir = ox >= cx ? 1 : -1;
+    o.scareDirY = o.y >= f.y ? 1 : -1;
+  }
 }
 
 static void eat(Fish& f, Pellet& p) {
@@ -341,6 +358,20 @@ void stepFish(Fish& f, double dt) {
   if (f.emoteLife > 0) f.emoteLife -= dt;
   if (f.restT > 0) f.restT -= dt;
 
+  // 受惊传染到点：真正炸开（睡着的也会被惊醒）
+  if (f.scareDelay > 0) {
+    f.scareDelay -= dt;
+    if (f.scareDelay <= 0) {
+      f.scareDelay = 0;
+      f.scare = 0.7 + rnd(0, 0.35);
+      if (f.scareDir) f.dir = f.scareDir;
+      f.satiety = clampd(f.satiety - SAT_SCARE_COST * 0.6, 0, 100);
+      f.mode = F_CRUISE;
+      f.modeT = std::max(f.modeT, 1.0);
+      f.emoteLife = 0;
+    }
+  }
+
   int tier = hungerTier(f);
   double speedMul = HUNGER_SPEED[tier] * FISH_SPEED;
 
@@ -398,6 +429,7 @@ void stepFish(Fish& f, double dt) {
     f.scare -= dt;
     f.x += f.dir * f.base * 3.2 * speedMul * dt;
     f.y += std::sin(M.t * 9 + f.seed) * 1.4 * dt;
+    if (f.scareDirY) f.y += f.scareDirY * 1.2 * speedMul * dt; // 炸群时上下也散开
     f.trail -= dt;
     if (f.trail <= 0) { f.trail = 0.06; spawnBubble(f.x + f.len / 2.0, f.y - 0.2); }
     if (f.temper == T_SHY) {
@@ -419,7 +451,20 @@ void stepFish(Fish& f, double dt) {
     for (Pellet& p : M.pellets) {
       double d = std::fabs(p.x - cx) + std::fabs(p.y - f.y) * 0.6;
       double range = tier >= 2 ? 22 : (tier == 1 ? 14 : (f.satiety > 70 ? 5 : 9));
-      if (d < range && d < bestD) { bestD = d; best = &p; }
+      if (d >= range) continue;
+      // 抢食互斥：同伴明显更近就把这粒让出去，自己去吃别的。否则几条鱼会盯着
+      // 同一粒叠在一起，吃掉时又一起消失 —— 看起来像只有一条鱼在吃。
+      bool taken = false;
+      for (const Fish& o : M.fish) {
+        if (&o == &f || o.scare > 0 || o.falling || o.returning || o.petT > 0) continue;
+        if (o.satiety >= APPETITE_FULL || o.restT > 0) continue;
+        double od = std::fabs(p.x - (o.x + o.len * 0.5)) + std::fabs(p.y - o.y) * 0.6;
+        int ot = hungerTier(o);
+        double orange = ot >= 2 ? 22 : (ot == 1 ? 14 : (o.satiety > 70 ? 5 : 9));
+        if (od < orange && od + 0.8 < d) { taken = true; break; }
+      }
+      if (taken) continue;
+      if (d < bestD) { bestD = d; best = &p; }
     }
     if (best) {
       f.mode = F_CRUISE;
