@@ -1,97 +1,97 @@
-# 赛博鱼缸 · ASCII Cyber Aquarium
+# 赛博鱼缸 · Cyber Aquarium
 
-浮在 Windows 桌面上的字符鱼缸桌宠：无边框、背景全透明——桌面上只看得见字符和那圈辉光。
-
-**主开发版本：Win32 原生 C++ 版**（单文件 ~400KB，内存 12~16MB，CPU 2~8% 单核）。
-Electron 版已归档为参考实现，见 `legacy-electron/`，不再主动迭代。
-
-`v1.5.0-native` · MIT · Windows 10/11 x64 · [原生版技术文档](docs/native.md) · [架构与 AI 修改手册](docs/ARCHITECTURE.md)
+一只浮在 Windows 桌面上的字符鱼缸：无边框、背景全透明，桌面上只看得见游动的鱼和一圈辉光。不挡操作、不进任务栏，可以喂食、抚摸，看它们从小鱼长大、成对繁殖。
 
 ![赛博鱼缸](shots-native/pure-light.png)
 
-## 快速上手（玩家）
+`v1.5.0` · MIT · Windows 10/11 x64 · [技术文档](docs/native.md) · [架构与 AI 修改手册](docs/ARCHITECTURE.md)
 
-1. 双击 `启动赛博鱼缸.cmd`（首次会自动编译，需 PATH 里有 MinGW-w64 `g++`）。
-2. 点水面撒鱼食；点鱼吓它；停在鱼身上摸它出 ♥；右击空白出菜单。
-3. 默认是「纯净画面」：只有鱼，画布全透明；菜单 →「纯净画面」可切回完整缸（水面/水草/沙床/螃蟹/HUD）。
-4. 存档在 `%APPDATA%\cyber-aquarium\`，删掉即恢复默认。
+## 下载安装（普通用户）
 
-> 不想看代码只想养鱼：去 [Releases](https://github.com/PanXingcheng01/cyber-aquarium/releases) 下打包好的安装版/便携版（当前为 Electron 版，原生版安装包尚未发布）。
+1. 打开 [Releases](https://github.com/ldzero/cyber-aquarium-pure/releases) 页面。
+2. 下载最新的 `cyber-aquarium.exe`。
+3. 放到任意文件夹（建议纯英文路径），双击即可运行——免安装、无额外运行库、单文件约 400 KB。
 
-## 鱼的生命周期与繁殖（v1.5）
+想开机自动出现：把 exe 的快捷方式放进启动文件夹（`Win+R` 输入 `shell:startup`）。
 
-每条鱼都有完整的电子宠物式一生：
+| 项 | 说明 |
+|---|---|
+| 系统要求 | Windows 10 / 11 64 位 |
+| 内存 | 12~16 MB |
+| CPU | 2~8%（单核） |
+| 首次运行提示 | 程序未签名，SmartScreen 可能拦截：点「更多信息」→「仍要运行」 |
 
-- **幼鱼 → 成鱼**：出生时体型是成鱼的 68%，约 5 分钟长成。
-- **衰老**：寿命 600~1080 秒随机；过了 75% 寿命开始褪色、变慢。
-- **濒死**：停止社交、慢慢沉底、整体变淡，约 7 秒后死亡。
-- **死亡特效**：组成鱼的符号逐个解体，带身份色下落、翻滚、落地回弹，最后淡出消失。
-- **死亡规则**（菜单可调）：温和（老死 + 长期饿死）/ 只老死 / 不死亡。
-- **繁殖**：两条成鱼满足心情/饥饿/亲密度条件时靠近产卵；幼鱼继承父母一方品种。自然繁殖上限 6 条，防止鱼太多占用资源；只剩 2 条时会加速回补。
+## 怎么玩
 
-## 开发（开发者）
+| 操作 | 效果 |
+|---|---|
+| 点击水面 | 撒一颗鱼食 |
+| 点击鱼 | 吓它一下 |
+| 鼠标停在鱼身上 | 抚摸，冒出爱心，亲密度上涨 |
+| 右键空白处 | 打开设置菜单 |
+| 右键鱼 | 显示这条鱼的状态（SAT 标签） |
+| 拖动空白处 | 移动鱼缸位置 |
+
+菜单里可以调整：
+
+- **画法**：像素鱼 / 符号鱼动态 / 经典字符鱼（三选一）
+- **尺寸**：小 / 中 / 大，或切到「纯净画面」（只留鱼，画布全透明）
+- **死亡规则**：温和（老死 + 长期饿死）/ 只老死 / 不死亡
+- **其他**：总在最前、扫描线、鱼状态面板、内置手册、退出
+
+## 鱼会做什么
+
+- **长大**：幼鱼出生时只有成鱼的 68% 大小，约 5 分钟长成。
+- **变老**：寿命 10~18 分钟；老了会褪色、游得更慢。
+- **繁殖**：两条成鱼的心情、饱食、亲密度都达标时靠近会产卵，幼鱼继承父母一方的品种；数量会自然控制在 2~6 条，避免占满画面。
+- **死亡**：濒死时停止社交、慢慢沉底、整体变淡；死后组成鱼身的符号会散开、翻滚着落到底部，再淡出。
+
+## 常见问题
+
+**鱼不动了？** 鱼会睡觉和悬停，属于正常行为。点一下或喂食就会醒。
+**点空白处没反应？** 纯净画面下只有鱼和气泡能接收点击（透明像素不响应鼠标），空白处请右键打开菜单。
+**存档在哪里？** `%APPDATA%\cyber-aquarium\native-state.txt`，删掉即恢复一个全新的鱼缸。
+**怎么退出？** 右键菜单点「退出」；或按 `Esc` 关闭菜单后再次右键退出。
+**会占很多资源吗？** 15fps 固定步进，内存 12~16 MB，日常几乎无感。
+
+## 开发者
 
 ```bat
-:: 编译（约 10 秒）
+:: 编译（MinGW-w64 g++，C++17，约 10 秒）
 build-native.cmd
 
 :: 启动
 build\cyber-aquarium.exe
 
-:: 自检（改完必跑）
-build\cyber-aquarium.exe --selftest    :: 交互回归（含繁殖上限断言）
-build\cyber-aquarium.exe --statetest   :: 存档往返
-build\cyber-aquarium.exe --menutest    :: 菜单几何
-build\cyber-aquarium.exe --clicktest   :: 点击链路
-build\cyber-aquarium.exe --bench 8     :: 纯合成基准
+:: 自检（改完必跑，退出码必须全 0）
+build\cyber-aquarium.exe --selftest     :: 交互回归（含繁殖上限断言）
+build\cyber-aquarium.exe --statetest    :: 存档往返
+build\cyber-aquarium.exe --menutest     :: 菜单几何
+build\cyber-aquarium.exe --clicktest    :: 点击链路
+
+:: 性能与运动诊断
+build\cyber-aquarium.exe --bench 8
+build\cyber-aquarium.exe --motion
 ```
 
-## 代码结构（原生版为主线）
+源码结构（`src/`，C++17）：
 
 ```text
-cyber-aquarium/
-├── src/                      # 主程序源码（C++17，12 个文件）
-│   ├── aq.h                  # 所有常量、结构体、跨模块接口（先看这里）
-│   ├── sim-core.cpp          # 品种表/体长参数/SAT 档位/颜色/随机数
-│   ├── sim-fish.cpp          # 鱼行为状态机 + 生命周期 + 繁殖
-│   ├── sim-crab.cpp           # 螃蟹心情状态机
-│   ├── sim-env.cpp           # 鱼食/气泡/气石/水草/浮尘/爱心/水流/碰撞/抚摸/死亡碎片
-│   ├── sim.cpp                # simStep 主循环 + 存档读写 + 初始化
-│   ├── fb.cpp                 # 帧缓冲混合原语（32bpp ARGB DIB）
-│   ├── draw.cpp               # 场景合成（字符网格/水面/水草/螃蟹/像素鱼/HUD/沙床）
-│   ├── font.cpp               # GDI 位图字库烘焙 + 辉光掩码
-│   ├── glyphfish.cpp          # 符号鱼逐字位姿（摆尾/张口/眨眼/吞咽/转身）
-│   ├── menu.cpp               # 右键菜单/鱼状态面板/手册面板
-│   └── main.cpp              # Win32 分层窗口/消息循环/鼠标交互/测试入口
-├── docs/
-│   ├── ARCHITECTURE.md       # 模块地图 + AI 修改手册（改代码前先读）
-│   └── native.md             # 原生版完整技术文档
-├── build-native.cmd          # 一键编译
-├── 启动赛博鱼缸.cmd           # 一键启动
-├── legacy-electron/           # 【归档】Electron 版行为模型参考，不再迭代
-├── shots-native/              # 自检截图
-└── plugins/themes/           # 主题包目录（原生版尚未接入，预留）
+├── aq.h            # 所有常量、结构体、跨模块接口（先看这里）
+├── sim-core.cpp    # 品种表 / 体长参数 / SAT 档位 / 颜色
+├── sim-fish.cpp    # 鱼行为状态机 + 生命周期 + 繁殖
+├── sim-crab.cpp    # 螃蟹心情状态机
+├── sim-env.cpp     # 鱼食/气泡/水草/浮尘/爱心/水流/死亡碎片
+├── sim.cpp         # simStep 主循环 + 存档读写 + 初始化
+├── fb.cpp          # 帧缓冲混合原语（32bpp ARGB DIB）
+├── draw.cpp        # 场景合成（字符网格/水面/水草/螃蟹/像素鱼/HUD/沙床）
+├── font.cpp        # GDI 位图字库烘焙 + 辉光掩码
+├── glyphfish.cpp   # 符号鱼逐字位姿（摆尾/张口/眨眼/吞咽/转身）
+├── menu.cpp        # 右键菜单 / 鱼状态面板 / 手册面板
+└── main.cpp        # Win32 分层窗口 / 消息循环 / 鼠标交互 / 测试入口
 ```
 
-## 开发流程约定
-
-1. **新功能先在 C++ 版实现**（`src/`）；Electron 版（`legacy-electron/app/`）只作行为模型对照，不再跟进。
-2. 改行为常量（鱼速/饥饿/性格权重/繁殖阈值等）时，以 `src/aq.h` 为唯一事实来源。
-3. 提交前跑 `--selftest` + `--statetest` + `--menutest` + `--clicktest`，必须全绿。
-4. 版本号：`package.json`（legacy）不再代表原生版；原生版版本写在 `docs/native.md` 顶部。
-
-## 与 Electron 版的关系
-
-| 项 | Electron 版（legacy） | C++ 版（主线） |
-| --- | --- | --- |
-| 状态 | 归档参考 | 主开发 |
-| 渲染 | Canvas 2D + Chromium | 位图字库 + 分层窗口 |
-| 内存 | ~340 MB | 12~16 MB |
-| CPU | ~19% | 2~8% 单核 |
-| 产物 | 285 MB 运行时 | ~400 KB 单 exe |
-| 行为模型 | 事实来源（已被 C++ 逐条对齐） | 已对齐，后续独立演进 |
-
-已知未移植项：主题包（`plugins/themes/*.json`）、独立手册窗口、托盘图标。详见 `docs/native.md`「已知限制」。
+改代码前请先读 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)（模块地图、AI 修改手册、验证流程、已知边界）。提交前四套自检必须全绿。
 
 ## 来源与致谢
 
@@ -104,4 +104,4 @@ cyber-aquarium/
 
 ## License
 
-MIT（见 `LICENSE`），保留上游版权声明。
+MIT（见 [LICENSE](LICENSE)），保留上游版权声明。
