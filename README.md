@@ -1,8 +1,8 @@
-# Cyber Aquarium pure
+﻿# Cyber Aquarium pure
 
 浮在 Windows 桌面上的赛博鱼缸：无边框、无缸体装饰，桌面上只看得见游动的鱼和一圈辉光。背景可切深色 / 玻璃 / 全透明三档。
 
-![Cyber Aquarium pure](shots-native/pure-light.png)
+![Cyber Aquarium pure](shots-native/pure-light-v15.png)
 
 `v1.5.0` · MIT · Windows 10/11 x64 · [技术文档](docs/native.md) · [架构与 AI 修改手册](docs/ARCHITECTURE.md)
 
