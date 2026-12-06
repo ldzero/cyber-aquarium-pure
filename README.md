@@ -93,6 +93,15 @@ cyber-aquarium/
 
 已知未移植项：主题包（`plugins/themes/*.json`）、独立手册窗口、托盘图标。详见 `docs/native.md`「已知限制」。
 
+## 来源与致谢
+
+本项目基于开源项目 [PanXingcheng01/cyber-aquarium](https://github.com/PanXingcheng01/cyber-aquarium)（MIT License）的 Win32 原生 C++ 版本二次开发。
+
+- 原始版权归 **PanXingcheng** 所有，`LICENSE` 中保留原始版权声明与许可全文；
+- 本仓库在上游基础上的修改：鱼的完整生命周期（成长/衰老/濒死/死亡碎片）、繁殖与人口控制、P0 性能优化、架构与开发文档补全；
+- 上游的行为模型、常量与渲染思路仍是本项目的重要参考，感谢原作者的开放与分享；
+- 如原作者希望调整署名或使用方式，请通过 Issue 联系。
+
 ## License
 
-MIT（见 `LICENSE`）。
+MIT（见 `LICENSE`），保留上游版权声明。
