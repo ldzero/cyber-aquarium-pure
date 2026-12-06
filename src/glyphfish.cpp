@@ -65,7 +65,9 @@ Geo geoOf(const Fish& f) {
   g.cellW = L.cellW;
   g.cellH = L.cellH;
   g.n = std::max(1, std::min(12, f.len));
-  g.pitch = g.cellW * PITCH_K;
+  // 体型成长：幼鱼的字符间距与字号一起收小，整条鱼看起来就是小一号的成鱼
+  const double bodyScale = fishBodyScale(f);
+  g.pitch = g.cellW * PITCH_K * bodyScale;
   g.len = g.pitch * std::max(0, g.n - 1);
   // 鱼心：不用鱼头做锚点 —— 一掉头整条身体就甩到画布外面去了
   g.cx = L.pad + (f.x + g.n * 0.5) * g.cellW;
@@ -102,8 +104,9 @@ double wagDamp(const Fish& f) {
   return 1.0;
 }
 
-// 把头到尾的摆动算成每个字符的位姿。返回个数。
-int buildPoses(const Fish& f, Pose* out) {
+// 把头到尾的摆动算成每个字符的位姿。only >= 0 时只算那一个体节
+// （嘴尖只需要头部，不必为了一颗头把整条鱼的 pow/atan2 都跑一遍）。
+static int buildPosesImpl(const Fish& f, Pose* out, int only) {
   Geo g = geoOf(f);
   const int n = g.n;
   const double span = std::max(1, n - 1);
@@ -111,7 +114,8 @@ int buildPoses(const Fish& f, Pose* out) {
   double wagMul = f.mode == F_SLEEP ? 0.15
                 : (f.mode == F_BURST ? 1.5
                 : (0.6 + 0.4 * f.effort));
-  const double A = g.cellH * AMP_K * wagDamp(f) * wagMul;
+  const double bodyScale = fishBodyScale(f);
+  const double A = g.cellH * AMP_K * wagDamp(f) * wagMul * bodyScale;
   const double ph = f.tailPhase;
 
   auto waveAt = [&](double u) {
@@ -123,16 +127,20 @@ int buildPoses(const Fish& f, Pose* out) {
     return A * (WAVE_P * p * std::sin(ph - WAVE_K * u) - q * WAVE_K * std::cos(ph - WAVE_K * u));
   };
 
-  // 弧长累积：x 方向推进量按当段切线取 cos
+  // 弧长累积：x 方向推进量按当段切线取 cos。
+  // 只算头部时 arc[0] 恒为 0，可以直接跳过整段积分。
   double arc[12] = {0};
-  for (int k = 1; k < n; ++k) {
-    double uMid = (k - 0.5) / span;
-    arc[k] = arc[k - 1] + g.pitch * std::cos(std::atan2(slopeAt(uMid), g.len));
+  if (only != 0) {
+    for (int k = 1; k < n; ++k) {
+      double uMid = (k - 0.5) / span;
+      arc[k] = arc[k - 1] + g.pitch * std::cos(std::atan2(slopeAt(uMid), g.len));
+    }
   }
 
   Atlas* at = atlasFor(L.cellW, L.cellH);
   int cnt = 0;
   for (int k = 0; k < n; ++k) {
+    if (only >= 0 && k != only) continue;
     double u = k / span;
     int bodyIdx = k;                               // body[] 是「头 → 尾」，k 也是从头数
     char32_t raw = f.body[bodyIdx];
@@ -170,7 +178,7 @@ int buildPoses(const Fish& f, Pose* out) {
     double rot = -g.face * base * ROTW[role];
 
     // 等比基准：先把该角色的墨迹高度拟合到 TGT，再让体节从前往后收细
-    double s = (TGT[role] * g.cellH) / inkH;
+    double s = (TGT[role] * g.cellH) / inkH * bodyScale;
     if (role == GR_GILL) s *= 1.00 - 0.22 * u;
     else if (role == GR_BODY) s *= 1.00 - 0.18 * u;
 
@@ -215,6 +223,8 @@ int buildPoses(const Fish& f, Pose* out) {
   return cnt;
 }
 
+int buildPoses(const Fish& f, Pose* out) { return buildPosesImpl(f, out, -1); }
+
 // 绘制顺序：尾 → 体 → 头 → 眼（重叠时头压体、眼压头）
 void drawOrder(const Pose* ps, int n, int* order) {
   int m = 0;
@@ -228,8 +238,7 @@ void drawOrder(const Pose* ps, int n, int* order) {
     if (ps[k].role == GR_EYE) order[m++] = k;                             // 眼压头
 }
 
-void paintOne(FrameBuffer& fb, const Fish& f, const Pose& p, const Geo& g, double alpha, bool glow) {
-  Atlas* at = atlasFor(L.cellW, L.cellH);
+void paintOne(FrameBuffer& fb, Atlas* at, const Fish& f, const Pose& p, const Geo& g, double alpha, bool glow) {
   const Glyph* gl = at->get(p.ch);
   if (!gl) return;
   // 眼睛不跟条纹走：小丑鱼第 6 条是近黑色条纹，拿它当眼就完全看不见了
@@ -267,8 +276,9 @@ void paintOne(FrameBuffer& fb, const Fish& f, const Pose& p, const Geo& g, doubl
 // 嘴尖（像素坐标）：头字符墨迹的外缘。直接拿鱼心当嘴会偏一整颗头。
 void mouthPx(const Fish& f, double& mx, double& my) {
   Geo g = geoOf(f);
-  Pose ps[12];
-  int n = buildPoses(f, ps);
+  Pose ps[1];
+  // 只要鱼头：整条鱼的姿态留给本帧的绘制层去算
+  int n = buildPosesImpl(f, ps, 0);
   if (!n) { mx = g.cx; my = g.cy; return; }
   Atlas* at = atlasFor(L.cellW, L.cellH);
   const Glyph* gl = at->get(ps[0].ch);
@@ -354,14 +364,18 @@ void glyphFishStep(Fish& f, double dt) {
 void drawGlyphFish(FrameBuffer& fb, const Fish& f) {
   Geo g = geoOf(f);
   if (g.n < 2) return;
+  Atlas* at = atlasFor(L.cellW, L.cellH);
   Pose ps[12];
   int n = buildPoses(f, ps);
   int order[12];
   drawOrder(ps, n, order);
-  for (int i = 0; i < n; ++i) paintOne(fb, f, ps[order[i]], g, 1.0, false);
+  // 濒死时整体慢慢变淡：配合灰化，读成「生命力在流失」
+  double alpha = f.dying > 0 ? clampd(0.55 + 0.45 * (f.dying / DYING_SECONDS), 0, 1) : 1.0;
+  for (int i = 0; i < n; ++i) paintOne(fb, at, f, ps[order[i]], g, alpha, false);
 }
 
 void drawGlyphFishGlow(FrameBuffer& fb) {
+  Atlas* at = atlasFor(L.cellW, L.cellH);
   Pose ps[12];
   int order[12];
   for (const Fish& f : M.fish) {
@@ -369,7 +383,42 @@ void drawGlyphFishGlow(FrameBuffer& fb) {
     if (g.n < 2) continue;
     int n = buildPoses(f, ps);
     drawOrder(ps, n, order);
-    for (int i = 0; i < n; ++i) paintOne(fb, f, ps[order[i]], g, 1.0, true);
+    for (int i = 0; i < n; ++i) paintOne(fb, at, f, ps[order[i]], g, 1.0, true);
+  }
+}
+
+// 整层绘制：一次算好所有鱼的姿态，辉光与鱼身共用。
+// 绘制顺序保持原样（先所有辉光、再所有鱼身），画面与逐条绘制完全一致，
+// 但每条鱼每帧的 pow/atan2/字形查表从 2 次降到 1 次。
+void drawGlyphFishLayer(FrameBuffer& fb) {
+  struct Entry {
+    const Fish* f;
+    Geo g;
+    Pose ps[12];
+    int n;
+    double alpha;
+  } es[FISH_MAX];
+  int en = 0;
+  for (const Fish& f : M.fish) {
+    if (en >= FISH_MAX) break;
+    Geo g = geoOf(f);
+    if (g.n < 2) continue;
+    Entry& e = es[en];
+    e.f = &f;
+    e.g = g;
+    e.n = buildPoses(f, e.ps);
+    e.alpha = f.dying > 0 ? clampd(0.55 + 0.45 * (f.dying / DYING_SECONDS), 0, 1) : 1.0;
+    ++en;
+  }
+  Atlas* at = atlasFor(L.cellW, L.cellH);
+  int order[12];
+  for (int i = 0; i < en; ++i) {
+    drawOrder(es[i].ps, es[i].n, order);
+    for (int k = 0; k < es[i].n; ++k) paintOne(fb, at, *es[i].f, es[i].ps[order[k]], es[i].g, 1.0, true);
+  }
+  for (int i = 0; i < en; ++i) {
+    drawOrder(es[i].ps, es[i].n, order);
+    for (int k = 0; k < es[i].n; ++k) paintOne(fb, at, *es[i].f, es[i].ps[order[k]], es[i].g, es[i].alpha, false);
   }
 }
 

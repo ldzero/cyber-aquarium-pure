@@ -14,6 +14,12 @@ shots/tmp*.png
 Thumbs.db
 .DS_Store
 
+# 调试输出（开发时遗留，不进仓库）
+debug-fish.txt
+debug-species.txt
+err.txt
+out.txt
+
 # 安装器构建文件：本地保留，不进仓库；Release 里正常提供 setup
 tools/installer.iss
 tools/build-setup.ps1

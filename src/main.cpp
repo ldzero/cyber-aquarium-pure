@@ -359,7 +359,6 @@ static int runClickTest() {
   struct Toggle { int id; bool* field; const char* name; };
   bool d0 = M.dark, s0 = M.scanline, p0 = M.pixelFish, g0 = M.glyphMotion, t0 = M.alwaysOnTop;
   Toggle toggles[] = {
-    {MI_THEME,       &M.dark,       "主题设置"},
     {MI_SCANLINE,    &M.scanline,   "扫描线"},
     {MI_PIXELFISH,   &M.pixelFish,  "像素鱼"},
     {MI_GLYPHMOTION, &M.glyphMotion,"符号鱼动态"},
@@ -388,6 +387,32 @@ static int runClickTest() {
     paint(g_fb);
   }
   M.dark = d0; M.scanline = s0; M.pixelFish = p0; M.glyphMotion = g0; M.alwaysOnTop = t0;
+
+  // 背景三档：深色(0) → 玻璃(1) → 全透明(2) → 深色(0)。
+  // 不走上面的通用 Toggle 表 —— 它是循环切换，不是翻转单个 bool。
+  {
+    int bgSaved = M.bgMode;
+    for (int round = 0; round < 3; ++round) {
+      double cx = 0, cy = 0;
+      M.bgMode = round; M.dark = (round != 2);   // 从第 round 档出发
+      bool found = menuRowCenter(MI_BGMODE, &cx, &cy);
+      int before = M.bgMode;
+      paint(g_fb);
+      uint64_t h0 = fbHash(g_fb);
+      clickAt2(g_hwnd, 2, 2, true);
+      bool opened = MENU.open && found;
+      clickAt2(g_hwnd, (int)cx, (int)cy, false);
+      int expect = (before + 1) % 3;
+      char msg[128];
+      snprintf(msg, 128, "背景档 %d→%d 点一下就切", before, M.bgMode);
+      check(opened && M.bgMode == expect && M.dark == (M.bgMode != 2) && !MENU.open, msg);
+      paint(g_fb);
+      snprintf(msg, 128, "背景档 %d 切换后画面真的变了", before);
+      check(fbHash(g_fb) != h0, msg);   // 玻璃 vs 深色 alpha 不同，全透明 vs 深色有无底板，hash 必然不同
+      paint(g_fb);
+    }
+    M.bgMode = bgSaved; M.dark = (M.bgMode != 2);
+  }
 
   // 尺寸：点「大」的圆点，应改档位并请求重排
   {
@@ -419,7 +444,7 @@ static int runClickTest() {
     double cx = 0, cy = 0;
     M.dark = d0;
     clickAt2(g_hwnd, 2, 2, true);
-    menuRowCenter(MI_THEME, &cx, &cy);
+    menuRowCenter(MI_BGMODE, &cx, &cy);
     int wx0 = winX, wy0 = winY;
     SendMessageW(g_hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM((int)cx, (int)cy));
     for (int i = 1; i <= 3; ++i)
@@ -498,6 +523,30 @@ static int runSelfTest(bool glyphMode) {
     M.fish = saved;
   }
 
+  // 群游：两条鱼同一水层、航点故意朝相反方向拉，聚合项应该把它们越拉越近。
+  // 不设航点的话随机落点会干扰结果，所以这里把航点固定住。
+  {
+    std::vector<Fish> saved = M.fish;
+    bool curIn = M.cursor.inside;
+    M.cursor.inside = false;
+    M.fish.clear();
+    Fish a = saved[0];
+    a.x = 24; a.y = 10; a.dir = 1; a.mode = F_CRUISE; a.modeT = 99;
+    a.scare = 0; a.petT = 0; a.falling = false; a.returning = false; a.bumpT = 0;
+    a.satiety = 90; a.restT = 0;
+    a.hasWay = true; a.wx = 2; a.wy = 10; a.wayT = 99;
+    Fish b = a;
+    b.x = 31; b.dir = -1; b.wx = 52;
+    M.fish.push_back(a);
+    M.fish.push_back(b);
+    M.pellets.clear();
+    double d0 = std::fabs(M.fish[0].x - M.fish[1].x);
+    for (int i = 0; i < 75; ++i) simStep(FRAME_MS / 1000.0);
+    check(std::fabs(M.fish[0].x - M.fish[1].x) < d0 - 1.0, "群游会把附近的鱼拉近");
+    M.cursor.inside = curIn;
+    M.fish = saved;
+  }
+
   // 惊吓
   double x0 = M.fish[0].x;
   scareFish(M.fish[0]);
@@ -515,7 +564,9 @@ static int runSelfTest(bool glyphMode) {
     scareFish(a);
     bool queued = b.scareDelay > 0;
     for (int i = 0; i < 8; ++i) simStep(FRAME_MS / 1000.0);
-    check(queued && (b.scare > 0 || b.scareDelay > 0), "受惊会传染给附近同伴");
+    // 用下标重新取：繁殖可能让 M.fish 扩容，之前的引用会失效
+    bool reacted = M.fish.size() >= 2 && (M.fish[1].scare > 0 || M.fish[1].scareDelay > 0);
+    check(queued && reacted, "受惊会传染给附近同伴");
   }
 
   // 软分离：完全重叠的两条鱼会被上下推开，不再穿模
@@ -549,21 +600,26 @@ static int runSelfTest(bool glyphMode) {
   // 抚摸：光标压在鱼身上不动
   M.cursor.inside = true;
   M.cursor.stamp = M.t;
-  Fish& f = M.fish[0];
-  f.satiety = 90;
-  f.petCool = 0;
+  {
+    Fish& f0 = M.fish[0];
+    f0.satiety = 90;
+    f0.petCool = 0;
+    f0.mode = F_CRUISE;
+    f0.modeT = 5;
+  }
   int hearts0 = M.pets;
-  f.mode = F_CRUISE;
-  f.modeT = 5;
   for (int i = 0; i < 90; ++i) {
-    M.cursor.x = (int)lround(f.x + f.len / 2.0);
-    M.cursor.y = (int)lround(f.y);
+    if (M.fish.empty()) break;
+    // 每帧重新取引用：繁殖会让 M.fish 扩容，长期持有的引用会失效
+    const Fish& ft = M.fish[0];
+    M.cursor.x = (int)lround(ft.x + ft.len / 2.0);
+    M.cursor.y = (int)lround(ft.y);
     M.cursor.stamp = M.t; // 静止
     simStep(FRAME_MS / 1000.0);
   }
   // 爱心 1.15 秒就飘散，所以看累计数而不是当前数组长度
   check(M.pets > hearts0, "抚摸出爱心");
-  check(f.petCool > 0, "摸满 2.5 秒后进冷却");
+  check(!M.fish.empty() && M.fish[0].petCool > 0, "摸满 2.5 秒后进冷却");
 
   // 边界与数值
   for (int i = 0; i < 900; ++i) simStep(FRAME_MS / 1000.0);
@@ -586,6 +642,131 @@ static int runSelfTest(bool glyphMode) {
   paint(g_fb);
   int litPure = litPixels();
   check(g_fb.px != nullptr && litPure > 0, "纯净画面画得出鱼");
+
+  // ---- 生命周期：成长 → 衰老濒死 → 死亡碎片 → 落地淡出；三档死亡规则
+  {
+    std::vector<Fish> saved = M.fish;
+    int savedRule = M.deathRule;
+    M.fish.clear();
+    M.deathGlyphs.clear();
+    M.pellets.clear();
+    M.cursor.inside = false;
+
+    Fish baby = saved[0];
+    baby.x = 20; baby.y = 9;
+    baby.growth = 0; baby.age = 0;
+    baby.dying = 0; baby.dead = false;
+    baby.scare = 0; baby.falling = false; baby.returning = false;
+    M.deathRule = DR_OLD;
+    M.fish.push_back(baby);
+    double g0 = M.fish[0].growth;
+    for (int i = 0; i < 60; ++i) simStep(FRAME_MS / 1000.0);
+    check(M.fish.size() == 1 && M.fish[0].growth > g0, "幼鱼会慢慢长大");
+
+    // 到寿：先进入濒死，再变成符号碎片
+    M.fish[0].age = M.fish[0].lifespan + 1;
+    simStep(FRAME_MS / 1000.0);
+    check(M.fish.size() == 1 && M.fish[0].dying > 0, "到寿的鱼进入濒死");
+    size_t glyphs0 = M.deathGlyphs.size();
+    int guard = 0;
+    while (!M.fish.empty() && guard++ < 300) simStep(FRAME_MS / 1000.0);
+    check(M.fish.empty(), "濒死结束后鱼被移除");
+    check(M.deathGlyphs.size() > glyphs0, "死后鱼身拆成符号碎片");
+    bool landed = false;
+    for (int i = 0; i < 120 && !landed; ++i) {
+      simStep(FRAME_MS / 1000.0);
+      for (const DeathGlyph& d : M.deathGlyphs) if (d.landed) landed = true;
+    }
+    check(landed, "碎片会落到缸底");
+    for (int i = 0; i < 900; ++i) simStep(FRAME_MS / 1000.0);
+    check(M.deathGlyphs.empty(), "落地后碎片淡出消失");
+
+    // 不死亡档：只衰老，不会进入濒死
+    M.deathRule = DR_NONE;
+    Fish old = saved[0];
+    old.age = old.lifespan + 5; old.dying = 0; old.dead = false;
+    M.fish.clear();
+    M.fish.push_back(old);
+    for (int i = 0; i < 30; ++i) simStep(FRAME_MS / 1000.0);
+    check(M.fish.size() == 1 && M.fish[0].dying <= 0, "不死亡档只衰老不死亡");
+
+    M.deathRule = savedRule;
+    M.fish = saved;
+    M.deathGlyphs.clear();
+  }
+
+  // ---- 繁殖：跨品种可配对、幼鱼出生、亲密度不靠抚摸也会自然增长
+  {
+    std::vector<Fish> saved = M.fish;
+    int savedRule = M.deathRule;
+    M.deathRule = DR_NONE;
+    M.pellets.clear();
+    M.deathGlyphs.clear();
+    M.cursor.inside = false;
+
+    Fish a = saved[0];
+    Fish b = saved[0];
+    for (const Fish& s : saved) if (s.temper != a.temper) { b = s; break; }
+    if (b.temper == a.temper) {
+      // 兜底：从品种表里找一种不同性格的鱼，确保测试的是「跨品种」
+      for (const SpeciesDef& s : SPECIES) {
+        if (s.temper != a.temper) {
+          b.temper = (Temper)s.temper;
+          b.len = s.bodyLen;
+          for (int k = 0; k < b.len; ++k) b.body[k] = s.body[k];
+          break;
+        }
+      }
+    }
+    auto prime = [](Fish& f, double x) {
+      f.x = x; f.y = 10;
+      f.growth = 1; f.mood = 80; f.satiety = 60; f.affinity = 60;
+      f.age = 0; f.lifespan = 99999; f.reproduceCd = 0;
+      f.dying = 0; f.dead = false; f.scare = 0; f.scareDelay = 0;
+      f.petT = 0; f.falling = false; f.returning = false;
+      f.mode = F_IDLE; f.modeT = 5;
+    };
+    prime(a, 20);
+    prime(b, 22);
+    M.fish.clear();
+    M.fish.push_back(a);
+    M.fish.push_back(b);
+    M.breedCd = 0; // 清掉前面长时间模拟留下的全局繁殖间隔
+    size_t before = M.fish.size();
+    for (int i = 0; i < 60 && M.fish.size() == before; ++i) simStep(FRAME_MS / 1000.0);
+    check(M.fish.size() > before, "两条成鱼会繁殖（允许跨品种）");
+    if (M.fish.size() > before) check(M.fish[before].growth < 0.1, "新生鱼是幼鱼");
+
+    // 亲密度自然增长：不喂食、不抚摸，10 秒也该涨
+    Fish solo = a;
+    solo.affinity = 10;
+    solo.satiety = 50;
+    solo.reproduceCd = 0;
+    M.fish.clear();
+    M.fish.push_back(solo);
+    for (int i = 0; i < 150; ++i) simStep(FRAME_MS / 1000.0);
+    check(!M.fish.empty() && M.fish[0].affinity > 10.2, "亲密度会自然增长");
+
+    // 繁殖上限：4 条成鱼反复满足条件，10 分钟内数量不应超过自然繁殖上限
+    M.fish.clear();
+    for (int i = 0; i < 4; ++i) {
+      Fish f = (i % 2 == 0) ? a : b;
+      prime(f, 18.0 + i * 2.0);
+      f.id = i + 1;
+      M.fish.push_back(f);
+    }
+    M.breedCd = 0;
+    int maxN = (int)M.fish.size();
+    for (int i = 0; i < 9000; ++i) {
+      simStep(FRAME_MS / 1000.0);
+      maxN = std::max(maxN, (int)M.fish.size());
+    }
+    check(maxN > 4, "条件合适时仍会繁殖");
+    check(maxN <= FISH_BREED_MAX, "自然繁殖不超过 6 条");
+
+    M.deathRule = savedRule;
+    M.fish = saved;
+  }
 
   printf("\n自检结果: %d 通过, %d 失败\n", pass, fail);
   return fail ? 1 : 0;
@@ -639,10 +820,19 @@ static int runStateTest() {
   M.sizeIdx = 2;
   M.dark = true;
   M.scanline = true;
+  M.deathRule = DR_OLD;
   winX = 123;
   winY = 456;
   int n0 = (int)M.fish.size();
   int plants0 = (int)M.plants.size();
+  int firstId = M.fish.empty() ? -1 : M.fish[0].id;
+  if (!M.fish.empty()) {
+    M.fish[0].age = 123.5;
+    M.fish[0].lifespan = 777.0;
+    M.fish[0].growth = 0.5;
+    M.fish[0].mood = 44.0;
+    M.fish[0].affinity = 66.0;
+  }
   // 模拟「配置改过、存档里还是旧鱼身」：把 body 改脏再存。读档后鱼身必须按品种表
   // 重建，否则画面上显示的符号会和 species.json 对不上。
   for (Fish& fi : M.fish)
@@ -653,6 +843,14 @@ static int runStateTest() {
   check((int)M.fish.size() == n0, "鱼数量恢复");
   check(M.sizeIdx == 2, "尺寸恢复");
   check(M.dark && M.scanline, "主题与效果恢复");
+  check(M.deathRule == DR_OLD, "死亡规则恢复");
+  bool lifeOk = false;
+  for (const Fish& f : M.fish)
+    if (f.id == firstId)
+      lifeOk = std::fabs(f.age - 123.5) < 0.2 && std::fabs(f.lifespan - 777.0) < 0.2 &&
+               std::fabs(f.growth - 0.5) < 0.01 && std::fabs(f.mood - 44.0) < 0.2 &&
+               std::fabs(f.affinity - 66.0) < 0.2;
+  check(lifeOk, "年龄/寿命/成长/心情/亲密恢复");
   check(winX == 123 && winY == 456, "窗口位置恢复");
   bool satOk = false;
   for (const Fish& f : M.fish) if (f.temper == T_SHY && std::fabs(f.satiety - 12.5) < 0.6) satOk = true;
@@ -1069,6 +1267,17 @@ int main() {
   LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
   bool console = false;
 
+  // GUI 子系统下没有现成控制台：只有当
+  //   1) 命令行带了 "--" 开头的子命令，且
+  //   2) 进程本身是从双击启动（GetConsoleWindow 为空）
+  // 时，才给自己申请一个控制台窗口。从 PowerShell/cmd 里跑自检时，控制台和 stdout
+  // 都是继承来的，printf 直接进管道，不能 AllocConsole（否则输出会被拐进新窗口丢失）。
+  if (argc > 1 && argv[1][0] == L'-' && argv[1][1] == L'-' && GetConsoleWindow() == nullptr) {
+    AllocConsole();
+    freopen("CONOUT$", "w", stdout);
+    freopen("CONOUT$", "w", stderr);
+  }
+
   if (argc > 1) {
     if (!wcscmp(argv[1], L"--selftest")) {
       console = true;
@@ -1175,10 +1384,8 @@ int main() {
       return rc;
     }
   }
-  if (!console) {
-    HWND cw = GetConsoleWindow();
-    if (cw) ShowWindow(cw, SW_HIDE); // 双击启动时不留黑框
-  }
+  // GUI 子系统：正常双击启动不分配控制台，也不会闪黑框。命令行自检模式的
+  // 控制台已在 main 开头按 "--" 前缀分配好了，这里不再处理。
   LocalFree(argv);
 
   enableDpiAware();

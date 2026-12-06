@@ -83,6 +83,30 @@ constexpr double HEART_LIFE = 1.15, HEART_RISE = 1.7;
 constexpr int HEART_CAP = 12;
 constexpr double SLEEP_WEIGHT[4] = {0.8, 1.8, 2.2, 1.2}; // 按 Temper 索引
 
+// ---------------------------------------------------------------- 生命周期
+// 电子宠物式的一生：幼鱼 → 成鱼 → 衰老 → 濒死 → 死亡（符号拆解落底）。
+// 死亡规则可在菜单里切三档，默认「温和」：老死 + 长期饿死，让缸里的鱼不会永葆青春。
+enum DeathRule { DR_GENTLE = 0, DR_OLD = 1, DR_NONE = 2 };
+constexpr double GROW_SECONDS = 300.0;  // 幼鱼长到成鱼所需时间
+constexpr double FISH_GROW_MIN = 0.68;  // 幼鱼体型 = 成鱼的这个比例
+constexpr double STARVE_DEATH = 50.0;   // 连续空胃多少秒会饿死（仅温和档）
+constexpr double DYING_SECONDS = 7.0;   // 濒死到彻底消失的时长
+constexpr double AGE_GREY_FROM = 0.75;  // 寿命过了这个比例开始显老
+
+// ---------------------------------------------------------------- 繁殖
+// 繁殖条件：两条成鱼靠近、心情好、不挨饿、亲密度够，就有概率产卵。
+// 不要求同品种：开局固定是 4 个不同品种，若只允许同品种，缸里永远凑不出一对。
+constexpr int FISH_MAX = 8;             // 硬上限（手动加鱼/读档），避免占用过多计算资源
+constexpr int FISH_BREED_MAX = 6;       // 自然繁殖上限：到 6 条就不再繁殖
+constexpr double REPRODUCE_DIST = 3.6;  // 亲鱼需要靠近到的格数
+constexpr double REPRODUCE_COOLDOWN = 180.0; // 每条亲鱼产卵后的冷却（秒）
+constexpr double REPRODUCE_GAP = 120.0;      // 两次繁殖之间的全局间隔（秒）
+constexpr double REPRODUCE_GAP_SCARCE = 30.0;// 只剩 2 条时的回补间隔
+constexpr double REPRODUCE_PROB = 0.35; // 满足条件时的产卵概率
+constexpr double REPRODUCE_MIN_MOOD = 50.0; // 心情低于此值不繁殖
+constexpr double REPRODUCE_MIN_SAT = 12.0;  // 饥饿低于此值（快饿死）不繁殖
+constexpr double REPRODUCE_MIN_AFF = 40.0;  // 亲密度低于此值不繁殖
+
 // ---------------------------------------------------------------- 生物数据
 // 品种定义：外观 + 性格参数一体化。新增品种不需要改 Temper 枚举。
 struct SpeciesDef {
@@ -130,6 +154,19 @@ struct Fish {
   double emoteLife = 0, emoteT = 0;
   int orbit = 0;
   double restT = 0; // 吃完歇着（对应 JS 的 fullT / rest）
+  // ---- 生命周期：出生时定下寿命，年龄随真实时间推进
+  double age = 0;        // 已存活秒数
+  double lifespan = 900; // 寿命（秒）
+  double growth = 1;     // 成长度 0=幼鱼 1=成鱼（只影响体型与一点点游速）
+  double mood = 70;      // 心情 0~100，受饥饿/抚摸/惊吓影响
+  double affinity = 20;  // 亲密度 0~100，抚摸与投喂会涨，惊吓会掉
+  double starveT = 0;    // 连续空胃时长（温和档用来判饿死）
+  double reproduceCd = 0; // 繁殖冷却时间（秒）
+  double dying = 0;      // >0 = 濒死倒计时，停止一切社交行为
+  bool dead = false;     // 濒死结束，等 sim 主循环生成死亡特效并移除
+  // 追食认领：锁定一粒细胞直到吃完或超时，避免几条鱼每帧重算距离、反复让来让去
+  int aimPellet = -1;
+  double aimT = 0;
 
   // ---- 游动质感（v1.4）：速度有惯性、巡游走航点、划水有节奏、身体会摆
   double vx = 0, vy = 0;      // 平滑后的速度（格/秒）
@@ -195,9 +232,34 @@ struct Dust { double x = 0, y = 0, vy = 0, a = 0; };
 struct Heart { double x = 0, y = 0, age = 0; };
 struct Puff { double x = 0, y = 0, age = 0; };
 
+// 死亡特效：鱼死后，组成鱼的每个符号变成独立碎片，慢慢落向缸底，
+// 落地后停留一会儿再淡出。它不是「布景」，所以纯净画面同样要画。
+struct DeathGlyph {
+  double x = 0, y = 0;     // 格坐标
+  double vx = 0, vy = 0;   // 速度（格/秒）
+  double vt = 2.4;         // 每片自己的终端速度，落得有快有慢
+  double sway = 0;         // 横向摇曳相位
+  double rot = 0;          // 翻滚角度
+  double spin = 0;         // 翻滚角速度
+  double scale = 1;        // 单片大小（远处略小，增加纵深）
+  double delay = 0;        // 离体延迟：尾巴先散、头最后散
+  double age = 0;          // 存活时长
+  double landT = 0;        // 落地时刻
+  double landY = 18.6;     // 落点行（每片略有高低）
+  double fade = 1;         // 透明度 1 → 0
+  int bounces = 0;         // 落地小弹跳次数
+  bool landed = false;
+  char32_t ch = 0;
+  u32 col = 0;
+};
+
 struct Model {
   // 视图状态
   int sizeIdx = 1; // 0 small 1 medium 2 large
+  // 背景三档：0=深色不透明 / 1=半透明玻璃（带 alpha，桌面隐约透出）/ 2=全透明。
+  // dark 只表示「要不要铺那块深色底板」，由 bgMode 派生（0/1 为 true，2 为 false），
+  // 老的绘制代码一律读 M.dark，不用关心三档差异。
+  int bgMode = 0;
   bool dark = false;
   bool alwaysOnTop = true;
   bool scanline = false;
@@ -210,6 +272,8 @@ struct Model {
   // 纯净画面：画布上只画鱼（和鱼自己吐的泡），不画水面/水草/沙床/螃蟹/HUD/边框。
   // 这是「只保留鱼」的展示模式，也是现在默认的画面。
   bool minimal = true;
+  // 死亡规则：0=温和（老死 + 长期饿死） 1=只老死 2=不死亡（只衰老）
+  int deathRule = DR_GENTLE;
   // 生物
   std::vector<Fish> fish;
   Crab crab;
@@ -219,6 +283,7 @@ struct Model {
   std::vector<Dust> dust;
   std::vector<Heart> hearts;
   std::vector<Puff> puffs;
+  std::vector<DeathGlyph> deathGlyphs;
   // 布景
   int sandSeed = 421;
   double t = 0;
@@ -240,6 +305,7 @@ struct Model {
   double tagUntil = 0;
   // 统计（自检/基准用）
   int feeds = 0, scares = 0, pets = 0, pinches = 0, frames = 0;
+  double breedCd = 0; // 全局繁殖间隔：避免刚死一条就立刻补满
   double lastStepMs = 0, lastPaintMs = 0;
   double qpcFreq = 1000.0;
   int pelletSeq = 0;
@@ -269,6 +335,7 @@ void addFish(int temperOrMinus1, double satiety);
 void addFishSpecies(int idx, double satiety);
 void spawnPellet(double x, double y);
 void spawnBubble(double x, double y);
+void spawnHeart(double x, double y); // 生育/抚摸共用的爱心生成
 void clickAt(double col, double row);   // 格坐标
 void feedAt(double col, double row);
 void scareFish(Fish& f);
@@ -282,6 +349,11 @@ Fish* fishAt(int col, int row);
 bool crabAt(int col, int row);
 bool teasingCrab();
 double crabCX();            // 螃蟹几何中心（格坐标）
+
+// 生命周期（渲染/存档共用）
+double fishBodyScale(const Fish& f);  // 体型缩放：幼鱼 < 1，成鱼 = 1
+double fishAgeGrey(const Fish& f);    // 衰老/濒死的灰化程度 0~1
+void spawnDeathGlyphs(const Fish& f); // 鱼死亡时把鱼身符号拆成掉落碎片
 
 // 模块内部接口（拆分后跨文件用，不对外）
 void stepFish(Fish& f, double dt);
@@ -367,6 +439,7 @@ void drawPixelFishGlow(FrameBuffer& fb);
 void glyphFishStep(Fish& f, double dt);
 void drawGlyphFish(FrameBuffer& fb, const Fish& f);
 void drawGlyphFishGlow(FrameBuffer& fb);
+void drawGlyphFishLayer(FrameBuffer& fb); // 整层一次算姿态：辉光 + 鱼身共用
 void glyphFishDump(const Fish& f);   // 调试：打印每个字符的位姿
 u32 fishCharColor(const Fish& f, int i);
 bool saveBmp(const FrameBuffer& fb, const wchar_t* path, u32 bg);
@@ -379,8 +452,8 @@ void fbMaskXform(FrameBuffer& fb, const uint8_t* a, int w, int h, double mcx, do
 
 // ---------------------------------------------------------------- 菜单与覆盖层
 enum MenuId {
-  MI_STATUS = 0, MI_FEED, MI_ADD, MI_REMOVE, MI_FRESH, MI_PLANTS,
-  MI_SIZE, MI_THEME, MI_SCANLINE, MI_PIXELFISH, MI_GLYPHMOTION, MI_TOP, MI_HELP, MI_QUIT, MI_COUNT
+  MI_STATUS = 0, MI_FEED, MI_ADD, MI_REMOVE, MI_FRESH, MI_PLANTS, MI_DEATH,
+  MI_SIZE, MI_BGMODE, MI_SCANLINE, MI_PIXELFISH, MI_GLYPHMOTION, MI_TOP, MI_HELP, MI_QUIT, MI_COUNT
 };
 struct MenuState {
   bool open = false;

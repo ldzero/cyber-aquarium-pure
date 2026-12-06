@@ -45,6 +45,15 @@ static void spawnFishFrom(const SpeciesDef& sp, double satiety, bool allowVarian
   }
   f.satiety = satiety >= 0 ? satiety : tankSat();
   f.seed = rnd(0, 6.28);
+  // 生命周期：刚出生的鱼是幼鱼，寿命随机，保证同一批鱼不会同时老死
+  f.age = 0;
+  f.lifespan = rnd(600, 1080);
+  f.growth = 0;
+  f.mood = rnd(60, 85);
+  f.affinity = rnd(15, 35);
+  f.starveT = 0;
+  f.dying = 0;
+  f.dead = false;
   f.x = rnd(2, COLS - f.len - 2);
   f.y = rnd(WATER_TOP + 1.6, WATER_BOTTOM - 1.0);
   f.dir = rnd(0, 1) < 0.5 ? 1 : -1;
@@ -88,13 +97,13 @@ static void spawnFishFrom(const SpeciesDef& sp, double satiety, bool allowVarian
 
 // 按品种表下标指定出生，用于初始化时保证品种不重复
 void addFishSpecies(int idx, double satiety) {
-  if ((int)M.fish.size() >= 8 || SPECIES.empty()) return;
+  if ((int)M.fish.size() >= FISH_MAX || SPECIES.empty()) return;
   int i = idx < 0 ? 0 : (idx >= (int)SPECIES.size() ? (int)SPECIES.size() - 1 : idx);
   spawnFishFrom(SPECIES[i], satiety, false);
 }
 
 void addFish(int temper, double satiety) {
-  if ((int)M.fish.size() >= 8) return;
+  if ((int)M.fish.size() >= FISH_MAX) return;
   int t = temper;
   const SpeciesDef* sp = nullptr;
   if (t < 0) {
@@ -162,6 +171,201 @@ int fishCellBodyIdx(const Fish& f, int i) {
   return f.dir < 0 ? i : f.len - 1 - i;
 }
 
+// ---------------------------------------------------------------- 生命周期
+// 体型：幼鱼瘦小，成长到成鱼后固定为 1。开方曲线让「小时候长得快」，
+// 玩家能明显看出新鱼在长大，而不是前几分钟几乎没变化。
+double fishBodyScale(const Fish& f) {
+  double g = clampd(f.growth, 0, 1);
+  return FISH_GROW_MIN + (1.0 - FISH_GROW_MIN) * std::sqrt(g);
+}
+
+// 灰化：老年逐渐褪色，濒死时快速变灰。绘制层把它混进水色灰蓝，
+// 读起来是「这条鱼真的老了」，而不是换个颜色。
+double fishAgeGrey(const Fish& f) {
+  double k = 0;
+  if (f.lifespan > 1) {
+    double u = (f.age / f.lifespan - AGE_GREY_FROM) / (1.0 - AGE_GREY_FROM);
+    k = clampd(u, 0, 1) * 0.30;
+  }
+  if (f.dying > 0) {
+    double d = 1.0 - clampd(f.dying / DYING_SECONDS, 0, 1);
+    k = std::max(k, 0.30 + 0.45 * d);
+  }
+  return k;
+}
+
+// 进入濒死：停止一切社交行为，慢慢沉底；倒计时结束后由 sim 主循环收走。
+static void startDying(Fish& f) {
+  if (f.dying > 0 || f.dead) return;
+  f.dying = DYING_SECONDS * rnd(0.85, 1.25);
+  f.mode = F_IDLE;
+  f.modeT = 99;
+  f.scare = 0;
+  f.scareDelay = 0;
+  f.petT = 0;
+  f.emote = U'\u2026';
+  f.emoteLife = 3.0;
+}
+
+// 死亡特效：把鱼身的每个字符拆成独立碎片。碎片带着各自的身份色，
+// 所以「一条小丑鱼散架」在画面上仍是那条小丑鱼的条纹。
+void spawnDeathGlyphs(const Fish& f) {
+  char32_t body[12];
+  int dr[12];
+  int n = fishRender(f, body, dr);
+  const double cx = f.x + (n - 1) * 0.5;
+  for (int i = 0; i < n; ++i) {
+    DeathGlyph d;
+    d.x = f.x + i;
+    d.y = f.y + dr[i];
+    d.ch = body[i];
+    d.col = fishCharColor(f, fishCellBodyIdx(f, i));
+    const double k = i / (double)std::max(1, n - 1); // 0 = 头 … 1 = 尾
+    // 离体时先从身体中线往两侧松一点：头「撑」得最久，尾巴先散
+    d.vx = (d.x - cx) * 0.10 + rnd(-0.06, 0.06);
+    d.vy = rnd(-0.06, 0.10);
+    d.vt = 2.0 + rnd(0, 0.9);            // 每片终端速度不同，落得有快有慢
+    d.sway = rnd(0, 6.28);
+    d.spin = rnd(-1.8, 1.8) * (0.4 + 0.6 * k);
+    d.rot = rnd(-0.12, 0.12);
+    d.scale = rnd(0.92, 1.06);
+    d.delay = (1.0 - k) * 0.14 + rnd(0, 0.10);
+    d.landY = WATER_BOTTOM - 0.35 + rnd(-0.20, 0.10);
+    M.deathGlyphs.push_back(d);
+  }
+  // 最后一口气：从鱼心冒一颗泡
+  spawnBubble(f.x + f.len * 0.5, f.y - 0.3);
+}
+
+// ---------------------------------------------------------------- 繁殖
+// 两条成鱼靠近时，如果双方都心情好、不挨饿、亲密度够，就有概率产卵。
+// 不要求同品种：开局是 4 个不同品种，若只允许同品种，缸里永远凑不出一对。
+// 幼鱼随机继承父母其中一方的品种与外观，出生时是幼鱼，过几分钟才长大。
+void stepReproduce(double dt) {
+  // 全局间隔先走：即使缸满了或暂时没有配对，倒计时也要继续
+  if (M.breedCd > 0) M.breedCd = std::max(0.0, M.breedCd - dt);
+  // 冷却先走：即使缸已经满了，冷却也要继续倒计时，否则鱼一死就要再等满一轮
+  for (Fish& f : M.fish) {
+    if (f.reproduceCd > 0) f.reproduceCd = std::max(0.0, f.reproduceCd - dt);
+  }
+
+  const int n0 = (int)M.fish.size();
+  if (n0 >= FISH_BREED_MAX || n0 < 2) return; // 自然繁殖上限 / 没有配对
+  if (M.breedCd > 0) return;                  // 两次繁殖之间留出间隔
+
+  // 鱼快死光时放宽条件，给种群一个「抢救」机会，避免最后两条也因心情差一点而绝后
+  const bool scarce = n0 <= 2;
+  const double minMood = scarce ? 35.0 : REPRODUCE_MIN_MOOD;
+  const double minAff = scarce ? 25.0 : REPRODUCE_MIN_AFF;
+  const double maxDist = scarce ? 7.0 : REPRODUCE_DIST;
+  const double prob = scarce ? 1.0 : REPRODUCE_PROB;
+
+  auto ready = [&](const Fish& f) {
+    return f.growth >= 0.8 && f.mood >= minMood &&
+           f.satiety >= REPRODUCE_MIN_SAT && f.affinity >= minAff &&
+           f.reproduceCd <= 0 && f.dying <= 0 && !f.dead && f.scare <= 0 &&
+           !f.falling && !f.returning;
+  };
+
+  // 用下标遍历并锁定 n0：产卵时 push_back 会让 vector 重新分配，
+  // 边走边往 M.fish 里塞会立刻让引用/迭代器失效，所以先算好再统一收尾。
+  bool bred = false;
+  for (int i = 0; i < n0 && !bred; ++i) {
+    if (!ready(M.fish[i])) continue;
+    for (int j = i + 1; j < n0; ++j) {
+      if (!ready(M.fish[j])) continue;
+      const Fish& a = M.fish[i];
+      const Fish& b = M.fish[j];
+      double dx = (b.x + b.len * 0.5) - (a.x + a.len * 0.5);
+      double dy = b.y - a.y;
+      if (std::sqrt(dx * dx + dy * dy) > maxDist) continue;
+
+      // 满足条件，按概率产卵
+      if (rnd(0, 1) >= prob) continue;
+
+      // 幼鱼随机继承父母其中一方的品种
+      const Fish& parent = rnd(0, 1) < 0.5 ? a : b;
+      const SpeciesDef* sp = nullptr;
+      for (const SpeciesDef& s : SPECIES) {
+        if (s.temper == parent.temper) { sp = &s; break; }
+      }
+      if (!sp) sp = &SPECIES[std::min((int)parent.temper, (int)SPECIES.size() - 1)];
+
+      Fish kid;
+      kid.temper = (Temper)sp->temper;
+      kid.base = sp->base;
+      kid.greed = sp->greed * rnd(0.92, 1.12);
+      kid.len = sp->bodyLen;
+      for (int k = 0; k < kid.len; ++k) kid.body[k] = sp->body[k];
+      kid.satiety = clampd((a.satiety + b.satiety) * 0.5, 30, 60);
+      kid.seed = rnd(0, 6.28);
+      kid.age = 0;
+      kid.lifespan = rnd(600, 1080);
+      kid.growth = 0; // 幼鱼
+      kid.mood = rnd(60, 85);
+      kid.affinity = clampd((a.affinity + b.affinity) * 0.5, 15, 45);
+      kid.starveT = 0;
+      kid.reproduceCd = REPRODUCE_COOLDOWN;
+      kid.dying = 0;
+      kid.dead = false;
+      kid.x = (a.x + b.x) * 0.5 + rnd(-0.5, 0.5);
+      kid.y = (a.y + b.y) * 0.5 + rnd(-0.3, 0.3);
+      kid.dir = rnd(0, 1) < 0.5 ? 1 : -1;
+      kid.mode = F_CRUISE;
+      kid.modeT = rnd(2, 5);
+      kid.id = nextId();
+      kid.vx = kid.dir * kid.base * FISH_SPEED * rnd(0.5, 0.9);
+      kid.vy = rnd(-0.08, 0.08);
+      kid.tailPhase = rnd(0, 6.28);
+      kid.wag = 0.2;
+      kid.effort = rnd(0.8, 1.15);
+      kid.effortT = rnd(0.4, 1.2);
+
+      // 继承亲鱼配色
+      static const u32 CLOWN_BANDS[7] = {0xff2d00, 0xffe9a8, 0xff5a00, 0xff7a00, 0xffe9a8, 0x240800, 0xff8a1f};
+      static const u32 RAIN[5] = {0x6ef9ff, 0x8affd0, 0xffe28a, 0xff8ada, 0xb7a4ff};
+      static const u32 ACC[5] = {0xff8ada, 0xffe28a, 0x8affd0, 0xb7a4ff, 0xff9f6e};
+      if (kid.temper == T_CLOWN) {
+        kid.paint = PAINT_CLOWN;
+        for (int k = 0; k < kid.len; ++k) kid.idCol[k] = CLOWN_BANDS[std::min(6, kid.len - 1 - k)];
+      } else {
+        double r = rnd(0, 1);
+        if (r < 0.4) {
+          kid.paint = PAINT_MONO;
+          kid.idCol[0] = kid.temper == T_SHY ? 0x6ef9ff : kid.temper == T_STILL ? 0xff8ada : 0xffe28a;
+          for (int k = 0; k < kid.len; ++k) kid.idCol[k] = kid.idCol[0];
+        } else if (r < 0.7) {
+          kid.paint = PAINT_DUO;
+          u32 acc = ACC[rndi(0, 4)];
+          for (int k = 0; k < kid.len; ++k) kid.idCol[k] = (k == 0 || k == kid.len - 1) ? acc : sp->color;
+        } else {
+          kid.paint = PAINT_RAINBOW;
+          int hue = rndi(0, 4);
+          for (int k = 0; k < kid.len; ++k) kid.idCol[k] = RAIN[(hue + (kid.len - 1 - k)) % 5];
+        }
+      }
+
+      // 先结算亲鱼（用下标，避免 push_back 后引用失效），再放入幼鱼。
+      // 繁殖只消耗很少体力：不喂食时若每次产卵都扣 5 点，亲鱼很快会跌破繁殖线。
+      M.fish[i].satiety = clampd(M.fish[i].satiety - 2.0, 0, 100);
+      M.fish[j].satiety = clampd(M.fish[j].satiety - 2.0, 0, 100);
+      // 低密度时缩短冷却，让最后两条能尽快把种群拉回安全区；
+      // 常规密度下每次繁殖后都有一段全局间隔，避免一路补到上限。
+      const double parentCd = scarce ? 60.0 : REPRODUCE_COOLDOWN;
+      M.fish[i].reproduceCd = parentCd;
+      M.fish[j].reproduceCd = parentCd;
+      M.breedCd = scarce ? (REPRODUCE_GAP_SCARCE + rnd(0, 20))
+                         : (REPRODUCE_GAP + rnd(0, 60));
+      M.fish.push_back(kid);
+      // 出生特效：小气泡 + 爱心
+      spawnBubble(kid.x, kid.y - 0.2);
+      spawnHeart(kid.x, kid.y - 0.5);
+      bred = true;
+      break;
+    }
+  }
+}
+
 // ---------------------------------------------------------------- 行为
 static void pickMode(Fish& f) {
   // 按 temper 字段匹配品种
@@ -170,7 +374,14 @@ static void pickMode(Fish& f) {
     if (s.temper == f.temper) { sp = &s; break; }
   }
   if (!sp) sp = &SPECIES[std::min((int)f.temper, (int)SPECIES.size() - 1)];
-  double w[4] = {5, 3, 2, sp->sleepWeight};
+  // 权重跟饥饿档走：饿的时候巡游、冲刺多，睡不踏实；吃饱了爱悬停、睡得沉。
+  // 之前这里是常量，导致饿极了的鱼照样能睡满 16 秒。
+  int tier = hungerTier(f);
+  // 心情好睡得香、也爱悬停；心情差更爱乱窜
+  double moodK = 0.65 + clampd(f.mood, 0, 100) / 100.0 * 0.70;
+  double w[4] = {5 + tier * 1.5 + (1.0 - moodK) * 2.0, 3 - tier * 0.4 + moodK,
+                 2 + tier * 0.8,
+                 sp->sleepWeight * moodK * (tier >= 2 ? 0.45 : (tier == 1 ? 0.8 : 1.2))};
   double total = w[0] + w[1] + w[2] + w[3];
   double r = rnd(0, total);
   int idx = 0;
@@ -190,6 +401,7 @@ static void pickMode(Fish& f) {
 }
 
 void scareFish(Fish& f) {
+  if (f.dying > 0 || f.dead) return; // 濒死的鱼已经「叫不动」了
   double cx = f.x + f.len * 0.5;
   // 先掉头：朝远离惊吓点的方向冲，否则会迎着点击方向蹿一下
   if (M.cursor.inside && std::fabs(M.cursor.x - cx) > 0.5)
@@ -197,6 +409,9 @@ void scareFish(Fish& f) {
   f.scare = 1.1;
   f.scareDirY = 0;
   f.satiety = clampd(f.satiety - SAT_SCARE_COST, 0, 100);
+  // 被吓会掉心情、掉亲密 —— 玩家「手欠」是有代价的
+  f.mood = clampd(f.mood - 10.0, 0, 100);
+  f.affinity = clampd(f.affinity - 1.5, 0, 100);
   f.mode = F_CRUISE;
   f.modeT = std::max(f.modeT, 1.0);
   M.scares++;
@@ -204,7 +419,7 @@ void scareFish(Fish& f) {
   // 炸群：附近同伴按距离延迟受惊，越远反应越慢，方向背离这条鱼。
   // 只有一条鱼被吓的话，看起来像「点了一只模型」；整群先后窜开才像一缸活鱼。
   for (Fish& o : M.fish) {
-    if (&o == &f || o.scare > 0 || o.scareDelay > 0) continue;
+    if (&o == &f || o.scare > 0 || o.scareDelay > 0 || o.dying > 0 || o.dead) continue;
     double ox = o.x + o.len * 0.5;
     double d = std::hypot(ox - cx, o.y - f.y);
     if (d > 9.0) continue;
@@ -218,6 +433,9 @@ static void eat(Fish& f, Pellet& p) {
   BodySize bs = bodySizeFor(f.len);
   f.satiety = clampd(f.satiety + rnd(bs.foodMin, bs.foodMax), 0, 100);
   f.restT = (f.satiety > 99) ? rnd(DIGEST_MIN, DIGEST_MAX) : rnd(0.7, 1.6);
+  // 吃饱让心情变好；被亲手喂大的鱼也会更亲人
+  f.mood = clampd(f.mood + 5.0, 0, 100);
+  f.affinity = clampd(f.affinity + 0.15, 0, 100);
   // 咬住这一口：嘴张满（随后 glyphFishStep 会让它合上），体节咀嚼几下，
   // 食物从喉部开始往下滑。三件事拼起来才是「吃」，只把粒子删掉读不出来。
   f.gMouth = 1.0;
@@ -349,14 +567,83 @@ static void steerTo(Fish& f, double sp, double dt, double accel) {
   else if (f.y > WATER_BOTTOM - 0.4) { f.y = WATER_BOTTOM - 0.4; if (f.vy > 0) f.vy = -std::fabs(f.vy); }
 }
 
+// ---------------------------------------------------------------- 群游
+// boids-lite：只补「聚合 + 对齐」两条，分离已经由 sim-env 的软分离负责。
+// 同性格的同伴贴得紧，异性格的只肯松松跟一段，胆小的不爱凑热闹。
+// 做法是把航点往同伴重心拉一点、纵向速度朝群体平均靠——不直接改位置，
+// 每条鱼自己的路线还在，不会整群糊成一个点。
+static void schoolWith(Fish& f, double dt) {
+  double cx = 0, cy = 0, avy = 0, wsum = 0;
+  const double fx = f.x + f.len * 0.5;
+  for (const Fish& o : M.fish) {
+    if (&o == &f) continue;
+    if (o.mode == F_SLEEP || o.falling || o.returning || o.scare > 0 || o.petT > 0 || o.dying > 0) continue;
+    double dx = (o.x + o.len * 0.5) - fx, dy = o.y - f.y;
+    double d = std::sqrt(dx * dx + dy * dy);
+    if (d > 13.0) continue;
+    double w = (o.temper == f.temper) ? 1.0 : 0.45;
+    if (f.temper == T_SHY) w *= 0.5;
+    cx += o.x * w;
+    cy += o.y * w;
+    avy += o.vy * w;
+    wsum += w;
+  }
+  if (wsum <= 0) return;
+  cx /= wsum; cy /= wsum; avy /= wsum;
+  // 聚合：航点朝重心偏 35%，离得越远拉得越狠（上限 1 倍）
+  double dc = std::sqrt((cx - f.x) * (cx - f.x) + (cy - f.y) * (cy - f.y));
+  double pull = 0.35 * std::min(1.0, dc / 9.0);
+  if (f.hasWay) { f.wx += (cx - f.wx) * pull; f.wy += (cy - f.wy) * pull; }
+  // 对齐：只对齐纵向节奏；横向仍交给各自航点，否则整群会压成一条横线
+  f.vy += (avy - f.vy) * std::min(1.0, dt * 1.2) * 0.6;
+}
+
 // 鱼的每帧步进（由 sim.cpp 的主循环调用）
 void stepFish(Fish& f, double dt) {
+  // ---- 生命周期：年龄、成长、心情缓慢回归
+  f.age += dt;
+  if (f.growth < 1.0) f.growth = std::min(1.0, f.growth + dt / GROW_SECONDS);
+  {
+    // 心情向「吃饱程度 + 亲密度」缓慢靠拢：不喂食时也能维持在可繁殖的水平
+    double moodBase = 42 + f.satiety * 0.38 + f.affinity * 0.18;
+    f.mood += (moodBase - f.mood) * std::min(1.0, dt * 0.02);
+    // 亲密度自然积累：同一缸里待久了会慢慢信任环境，不喂食、不抚摸也能繁殖
+    if (f.satiety > 5 && f.scare <= 0)
+      f.affinity = clampd(f.affinity + dt * 0.08, 0, 100);
+  }
+
+  // ---- 濒死：不再进食/社交，缓慢沉底；倒计时结束后由 sim 主循环收走
+  if (f.dying > 0) {
+    f.dying -= dt;
+    f.scare = 0;
+    f.petT = 0;
+    f.scareDelay = 0;
+    f.vx *= std::exp(-2.0 * dt);
+    f.vy = 0;
+    f.y = std::min(f.y + 0.36 * dt, WATER_BOTTOM - 0.5);
+    f.x += std::sin(M.t * 0.7 + f.seed) * 0.10 * dt;
+    f.wag = 0.10;
+    if (f.dying <= 0) { f.dying = 0; f.dead = true; }
+    return;
+  }
+
+  // ---- 死亡判定：老死（永远生效，除了「不死亡」档）+ 长期饿死（只有温和档）
+  if (M.deathRule != DR_NONE && f.age >= f.lifespan) startDying(f);
+  if (M.deathRule == DR_GENTLE) {
+    if (f.satiety <= 0.5) f.starveT += dt;
+    else f.starveT = std::max(0.0, f.starveT - dt * 2.0);
+    if (f.starveT >= STARVE_DEATH) startDying(f);
+  } else {
+    f.starveT = 0;
+  }
+
   f.think -= dt;
   f.modeT -= dt;
   if (f.glowT > 0) f.glowT = std::max(0.0, f.glowT - dt);
   if (f.petCool > 0) f.petCool = std::max(0.0, f.petCool - dt);
   if (f.emoteLife > 0) f.emoteLife -= dt;
   if (f.restT > 0) f.restT -= dt;
+  if (f.aimT > 0) { f.aimT -= dt; if (f.aimT <= 0) f.aimPellet = -1; }
 
   // 受惊传染到点：真正炸开（睡着的也会被惊醒）
   if (f.scareDelay > 0) {
@@ -373,7 +660,10 @@ void stepFish(Fish& f, double dt) {
   }
 
   int tier = hungerTier(f);
-  double speedMul = HUNGER_SPEED[tier] * FISH_SPEED;
+  // 心情与成长影响游速：小鱼略慢，心情好更有活力
+  double moodK = 0.90 + clampd(f.mood, 0, 100) / 100.0 * 0.20;
+  double speedMul = HUNGER_SPEED[tier] * FISH_SPEED * moodK;
+  speedMul *= 0.86 + 0.14 * clampd(f.growth, 0, 1);
 
   // 被倒进水里
   if (f.falling) {
@@ -446,27 +736,43 @@ void stepFish(Fish& f, double dt) {
   // 追食
   if (f.satiety < APPETITE_FULL && f.restT <= 0) {
     const double cx = f.x + f.len * 0.5;
+    const double range = tier >= 2 ? 22 : (tier == 1 ? 14 : (f.satiety > 70 ? 5 : 9));
     Pellet* best = nullptr;
     double bestD = 1e9;
+    // 认领了的鱼食只要还在（范围略放宽）就继续吃它，不重新挑：
+    // 否则两条鱼距离一接近，互斥判定每帧翻一次，鱼会在两粒之间来回换目标。
+    if (f.aimPellet >= 0) {
+      for (Pellet& p : M.pellets) {
+        if (p.id != f.aimPellet) continue;
+        double d = std::fabs(p.x - cx) + std::fabs(p.y - f.y) * 0.6;
+        if (d < range * 1.6) best = &p;
+        break;
+      }
+      if (!best) { f.aimPellet = -1; f.aimT = 0; }
+    }
     for (Pellet& p : M.pellets) {
+      if (best) break; // 守着已认领的目标，不再重挑
       double d = std::fabs(p.x - cx) + std::fabs(p.y - f.y) * 0.6;
-      double range = tier >= 2 ? 22 : (tier == 1 ? 14 : (f.satiety > 70 ? 5 : 9));
       if (d >= range) continue;
       // 抢食互斥：同伴明显更近就把这粒让出去，自己去吃别的。否则几条鱼会盯着
       // 同一粒叠在一起，吃掉时又一起消失 —— 看起来像只有一条鱼在吃。
       bool taken = false;
       for (const Fish& o : M.fish) {
-        if (&o == &f || o.scare > 0 || o.falling || o.returning || o.petT > 0) continue;
+        if (&o == &f || o.scare > 0 || o.falling || o.returning || o.petT > 0 || o.dying > 0) continue;
         if (o.satiety >= APPETITE_FULL || o.restT > 0) continue;
         double od = std::fabs(p.x - (o.x + o.len * 0.5)) + std::fabs(p.y - o.y) * 0.6;
         int ot = hungerTier(o);
         double orange = ot >= 2 ? 22 : (ot == 1 ? 14 : (o.satiety > 70 ? 5 : 9));
+        // 对方已经认领、而且比我近：让出去
+        if (o.aimPellet == p.id && o.aimT > 0 && od < d) { taken = true; break; }
         if (od < orange && od + 0.8 < d) { taken = true; break; }
       }
       if (taken) continue;
       if (d < bestD) { bestD = d; best = &p; }
     }
     if (best) {
+      f.aimPellet = best->id;
+      f.aimT = 0.55; // 每帧续约：只要还追着就一直持有，停下来 0.55s 后释放
       f.mode = F_CRUISE;
       // 朝向只由「食物在身体中心哪一侧」决定，并留 0.5 格回差。
       // 旧写法拿嘴的位置算方向、又拿嘴算位移：鱼和食物一水平重合，嘴就随朝向
@@ -482,6 +788,8 @@ void stepFish(Fish& f, double dt) {
       // 到嘴边，或食物已经压在头这一侧的身体上（竖直方向也贴住了）就直接咬
       if (bite <= 0.95 || (ahead <= 0 && std::fabs(best->y - f.y) <= 0.9)) {
         eat(f, *best);
+        f.aimPellet = -1;
+        f.aimT = 0;
         M.pellets.erase(std::remove_if(M.pellets.begin(), M.pellets.end(),
                                        [pid](const Pellet& p) { return p.id == pid; }),
                         M.pellets.end());
@@ -524,6 +832,7 @@ void stepFish(Fish& f, double dt) {
       if (f.effortT <= 0) { f.effortTarget = rnd(0.55, 1.32); f.effortT = rnd(0.45, 1.5); }
       f.effort += (f.effortTarget - f.effort) * std::min(1.0, dt * 3.6);
       steerTo(f, f.base * speedMul * f.effort, dt, 2.6);
+      schoolWith(f, dt);
       break;
     }
     case F_IDLE:

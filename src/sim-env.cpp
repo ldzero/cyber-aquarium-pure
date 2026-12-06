@@ -16,6 +16,16 @@ void spawnPellet(double x, double y) {
   M.pellets.push_back(p);
 }
 
+// 生育/抚摸共用的爱心生成：超过上限就不生成，避免粒子过多
+void spawnHeart(double x, double y) {
+  if ((int)M.hearts.size() >= HEART_CAP) return;
+  Heart h;
+  h.x = clampd(x, 1, COLS - 2);
+  h.y = clampd(y, WATER_TOP + 0.4, WATER_BOTTOM - 0.5);
+  h.age = 0;
+  M.hearts.push_back(h);
+}
+
 static void stepPellets(double dt) {
   for (int i = (int)M.pellets.size() - 1; i >= 0; --i) {
     Pellet& p = M.pellets[i];
@@ -189,6 +199,47 @@ static void stepPuffs(double dt) {
   }
 }
 
+// ---------------------------------------------------------------- 死亡碎片
+// 鱼死后，组成它的每个符号独立下落：起步慢、越落越快，落地后停一会儿再淡出。
+// 这里只管物理与寿命，画法在 draw.cpp（纯净画面也照画）。
+static void stepDeathGlyphs(double dt) {
+  for (int i = (int)M.deathGlyphs.size() - 1; i >= 0; --i) {
+    DeathGlyph& d = M.deathGlyphs[i];
+    d.age += dt;
+    // 刚死的一瞬碎片先原地停一下，再按延迟从尾到头依次松脱
+    if (d.age < d.delay) continue;
+    if (!d.landed) {
+      d.vy = std::min(d.vt, d.vy + 1.15 * dt);          // 重力 + 各自终端速度
+      d.vx *= std::exp(-0.85 * dt);                      // 水的横向阻尼
+      d.x += (d.vx + std::sin(M.t * 1.5 + d.sway) * 0.09) * dt;
+      d.y += d.vy * dt;
+      d.rot += d.spin * dt;
+      d.x = clampd(d.x, 0.2, COLS - 0.8);
+      if (d.y >= d.landY) {
+        const double impact = d.vy;
+        d.y = d.landY;
+        if (d.bounces < 1 && impact > 1.25) {
+          // 磕到缸底轻轻弹一下，再落定 —— 不是「瞬间钉住」
+          d.bounces++;
+          d.vy = -impact * 0.20;
+          d.vx *= 0.45;
+          d.spin *= 0.45;
+        } else {
+          d.landed = true;
+          d.landT = d.age;
+          d.vy = 0;
+          d.vx = 0;
+          d.spin = 0;
+        }
+      }
+    } else {
+      // 落地后先停 1.1 秒让人看清，再用 2.6 秒淡出
+      d.fade = clampd(1.0 - (d.age - d.landT - 1.1) / 2.6, 0, 1);
+      if (d.fade <= 0.001) M.deathGlyphs.erase(M.deathGlyphs.begin() + i);
+    }
+  }
+}
+
 // ---------------------------------------------------------------- 水流
 void stirWater(double power) {
   M.water.vx += rnd(-1, 1) * 4.0 * power;
@@ -243,6 +294,7 @@ static void stepBumps(double dt) {
       Fish& a = M.fish[i];
       Fish& b = M.fish[j];
       if (a.falling || b.falling || a.returning || b.returning) continue;
+      if (a.dying > 0 || b.dying > 0 || a.dead || b.dead) continue;
       const bool as = a.mode == F_SLEEP, bs = b.mode == F_SLEEP;
       if (as && bs) continue;
       const double acx = a.x + a.len * 0.5, bcx = b.x + b.len * 0.5;
@@ -275,7 +327,7 @@ static void stepBumps(double dt) {
     f.y = clampd(f.y, WATER_TOP + 1.2, WATER_BOTTOM - 0.2);
   }
   for (Fish& f : M.fish) {
-    if (f.mode == F_SLEEP || f.bumpT > 0) continue;
+    if (f.mode == F_SLEEP || f.bumpT > 0 || f.dying > 0 || f.dead) continue;
     if (std::fabs((f.x + f.len / 2.0) - crabCX()) > 3.5) continue;
     if (std::fabs(f.y - M.crab.y) > 1.2) continue;
     if (rnd(0, 1) > dt * 4) continue;
@@ -291,7 +343,8 @@ static void stepPetting(double dt) {
   if (cur.inside) {
     target = fishAt((int)cur.x, (int)cur.y);
   }
-  if (!target || target->mode == F_SLEEP || target->satiety < PET_MIN_SAT || target->petCool > 0) {
+  if (!target || target->mode == F_SLEEP || target->satiety < PET_MIN_SAT || target->petCool > 0 ||
+      target->dying > 0 || target->dead) {
     M.petHold = 0;
     M.petFishId = -1;
     return;
@@ -309,6 +362,9 @@ static void stepPetting(double dt) {
   if (M.petHold >= sp->petDwell) {
     target->petT = 0.25;
     target->modeT = std::max(target->modeT, 0.6);
+    // 被摸：心情与亲密度一起涨；养得越久越亲人
+    target->mood = clampd(target->mood + dt * 6.0, 0, 100);
+    target->affinity = clampd(target->affinity + dt * 2.0, 0, 100);
     double gap = sp->petHeartGap;
     M.petHeartT -= dt;
     if (M.petHeartT <= 0 && (int)M.hearts.size() < HEART_CAP) {
@@ -373,6 +429,7 @@ void simStepEntities(double dt) {
   // 鱼的步进在 sim.cpp 里单独循环（要算 SAT 衰减和摆尾相位）
   stepHearts(dt);
   stepPuffs(dt);
+  stepDeathGlyphs(dt);
   stepCrab(dt);
   stepBubbles(dt);
   stepDust(dt);

@@ -26,10 +26,11 @@ static const Item ITEMS[] = {
   {R_SEP, 0, nullptr},
   {R_ACTION, MI_FRESH,    L"换一缸清水"},
   {R_ACTION, MI_PLANTS,   L"换一缸水草"},
+  {R_ACTION, MI_DEATH,    L"死亡规则"},
   {R_SEP, 0, nullptr},
   {R_INLINE, MI_SIZE,     L"尺寸"},
   {R_SEP, 0, nullptr},
-  {R_ACTION, MI_THEME,    L"主题设置"},
+  {R_ACTION, MI_BGMODE,    L"背景"},
   {R_ACTION, MI_SCANLINE, L"扫描线"},
   {R_ACTION, MI_PIXELFISH,L"像素鱼"},
   {R_ACTION, MI_GLYPHMOTION,L"符号鱼动态"},
@@ -43,7 +44,10 @@ static const int ITEM_N = (int)(sizeof(ITEMS) / sizeof(ITEMS[0]));
 
 static const wchar_t* valueOf(int id) {
   switch (id) {
-    case MI_THEME: return M.dark ? L"深色" : L"透明";
+    case MI_BGMODE:
+      return M.bgMode == 0 ? L"深色" : (M.bgMode == 1 ? L"玻璃" : L"全透明");
+    case MI_DEATH:
+      return M.deathRule == DR_GENTLE ? L"温和" : (M.deathRule == DR_OLD ? L"只老死" : L"不死亡");
     case MI_SCANLINE: return M.scanline ? L"开" : L"关";
     case MI_PIXELFISH: return renderModeGet() == 1 ? L"开" : L"关";
     case MI_GLYPHMOTION: return renderModeGet() == 2 ? L"开" : L"关";
@@ -244,7 +248,15 @@ void menuInvoke(int id) {
       break;
     case MI_FRESH: pourAll(); break;
     case MI_PLANTS: seedPlants(); seedDust(); break;
-    case MI_THEME: M.dark = !M.dark; break;
+    case MI_DEATH:
+      // 温和 → 只老死 → 不死亡 → 温和
+      M.deathRule = (M.deathRule + 1) % 3;
+      break;
+    case MI_BGMODE:
+      // 深色(0) → 玻璃(1) → 全透明(2) → 深色(0)
+      M.bgMode = (M.bgMode + 1) % 3;
+      M.dark = (M.bgMode != 2);   // 全透明档不铺底板，其余两档都铺（透明度不同）
+      break;
     case MI_SCANLINE: M.scanline = !M.scanline; break;
     case MI_PIXELFISH: renderModeSet(renderModeGet() == 1 ? 2 : 1); break;
     case MI_GLYPHMOTION: renderModeSet(renderModeGet() == 2 ? 1 : 2); break;
@@ -319,28 +331,57 @@ static const wchar_t* temperName(int t) {
   }
 }
 
+// 年龄阶段：幼鱼 / 成年 / 老年 / 濒死。看「成长度 + 寿命进度」一起判断，
+// 刚出生的鱼即使寿命进度很小，也先显示幼鱼。
+static const wchar_t* ageName(const Fish& f) {
+  if (f.dying > 0 || f.dead) return L"濒死";
+  if (f.growth < 0.45) return L"幼鱼";
+  if (f.lifespan > 1 && f.age / f.lifespan > AGE_GREY_FROM) return L"老年";
+  return L"成年";
+}
+
 static void drawStatus(FrameBuffer& fb) {
   Atlas* a = at();
   int rows = statusPanelRows();
   double sc = menuScale();
   int rowStep = (int)lround(22.0 * sc);
-  int w = textWidth(U32(L"编号     品种     饥饿状态"), *a) + (int)lround(40.0 * sc);
+  // 列偏移用同一个基准算，表头与数值一定对齐
+  const int cId = 0;
+  const int cKind = (int)lround(34.0 * sc);
+  const int cSat = (int)lround(92.0 * sc);
+  const int cMood = (int)lround(138.0 * sc);
+  const int cAff = (int)lround(182.0 * sc);
+  const int cAge = (int)lround(226.0 * sc);
+  int w = menuPad() * 2 + cAge + textWidth(U32(L"老年"), *a) + (int)lround(6.0 * sc);
   int h = rows * rowStep + menuPad() * 2;
   Rect r{(L.width - w) / 2, (L.height - h) / 2, w, h};
   if (r.y < 6) r.y = 6;
   drawPanel(fb, r);
-  fbText(fb, r.x + menuPad(), r.y + menuPad(), U32(L"编号  品种  饱和度"), 0x9cfffb, *a, 1.0);
+  static const wchar_t* HDR[6] = {L"编号", L"品种", L"饥饿", L"心情", L"亲密", L"年龄"};
+  const int HX[6] = {cId, cKind, cSat, cMood, cAff, cAge};
+  for (int k = 0; k < 6; ++k)
+    fbText(fb, r.x + menuPad() + HX[k], r.y + menuPad(), U32(HDR[k]), 0x9cfffb, *a, 1.0);
   fbFillRect(fb, r.x + menuPad(), r.y + menuPad() + (int)lround(20.0 * sc), r.w - menuPad() * 2, 1, 0x2dbeba, 0.5);
   for (int i = 0; i < (int)M.fish.size(); ++i) {
     const Fish& f = M.fish[i];
     int y = r.y + menuPad() + (int)lround(24.0 * sc) + i * rowStep;
+    int x0 = r.x + menuPad();
     wchar_t id[16];
     swprintf(id, 16, L"%02d", f.id);
-    fbText(fb, r.x + menuPad(), y, U32(id), 0x7fc4bf, *a, 1.0);
-    fbText(fb, r.x + menuPad() + (int)lround(42.0 * sc), y, U32(temperName(f.temper)), 0x9fe6e0, *a, 1.0);
+    fbText(fb, x0 + cId, y, U32(id), 0x7fc4bf, *a, 1.0);
+    const wchar_t* tn = f.dying > 0 ? L"濒死" : temperName(f.temper);
+    fbText(fb, x0 + cKind, y, U32(tn), 0x9fe6e0, *a, 1.0);
     wchar_t sat[16];
     swprintf(sat, 16, L"%d%%", (int)lround(f.satiety));
-    fbText(fb, r.x + r.w - menuPad() - textWidth(U32(sat), *a), y, U32(sat), satToneOf(f.satiety), *a, 1.0);
+    fbText(fb, x0 + cSat, y, U32(sat), satToneOf(f.satiety), *a, 1.0);
+    wchar_t mood[16];
+    swprintf(mood, 16, L"%d", (int)lround(f.mood));
+    fbText(fb, x0 + cMood, y, U32(mood), satToneOf(f.mood), *a, 1.0);
+    wchar_t aff[24];
+    swprintf(aff, 24, L"\u2665%d", (int)lround(f.affinity));
+    fbText(fb, x0 + cAff, y, U32(aff), 0xff9fc4, *a, 1.0);
+    bool dying = f.dying > 0 || f.dead;
+    fbText(fb, x0 + cAge, y, U32(ageName(f)), dying ? 0xffb0a8 : 0x9fe6e0, *a, 1.0);
   }
   fbText(fb, r.x + menuPad(), r.y + h - menuPad() - (int)lround(18.0 * sc), U32(L"右键或点击关闭"), 0x4f8f8b, *a, 1.0);
 }
