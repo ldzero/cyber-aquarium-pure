@@ -7,12 +7,14 @@ dist/
 # 依赖
 node_modules/
 
-# 临时文件 / 截图自检输出
+# 临时文件 / 截图自检输出（截图可由 --shot / --glyphshots 重新生成）
 *.log
-shots/test.png
-shots/tmp*.png
+shots/
 Thumbs.db
 .DS_Store
+
+# Agent 工作记录，不属于项目内容
+.workbuddy/
 
 # 调试输出（开发时遗留，不进仓库）
 debug-fish.txt
@@ -32,3 +34,8 @@ build/
 
 # 预览图产物（脚本可复现，不进仓库）
 bench/out/
+preview/out/
+
+# 自检截图产物（README 里的封面图除外）
+shots-native/*
+!shots-native/pure-light.png
