@@ -263,8 +263,8 @@ void paintOne(FrameBuffer& fb, Atlas* at, const Fish& f, const Pose& p, const Ge
   }
   // 描边：浅色壁纸下没有它就糊成一片。和网格渲染一致——暗色掩码先压 1px。
   // 旋转/缩放过的字形不能靠 put() 的整格偏移，所以这里单独画一遍。
-  // 纯净画面没有水草和深色缸底垫背，鱼直接贴在壁纸上，描边要更实一点才立得住。
-  const double edge = M.minimal ? 0.80 : 0.62;
+  // 画面里没有水草和深色缸底垫背，鱼直接贴在壁纸上，描边要实一点才立得住。
+  const double edge = 0.80;
   fbMaskXform(fb, gl->a.data(), gl->w, gl->h,
               gl->ix + gl->iw * 0.5, gl->iy + gl->ih * 0.5,
               p.x, p.y + 1.0, p.rot, s, 0x02080b, edge * alpha * ia, false);
@@ -423,6 +423,8 @@ void drawGlyphFishLayer(FrameBuffer& fb) {
 }
 
 // 调试用：把一个字符鱼的位姿全打印出来，核对「谁在左、谁在右、角色有没有认错」
+// 注意：fish 的 body 里合法字符不全是 ASCII（`·` 是 U+00B7），超出 ASCII 的一律
+// 打成 U+XXXX 而不是 `?` —— 否则「有个字符不认得」和「这里真出坏字符」看起来一样。
 void glyphFishDump(const Fish& f) {
   Geo g = geoOf(f);
   Pose ps[12];
@@ -430,9 +432,13 @@ void glyphFishDump(const Fish& f) {
   printf("fish len=%d dir=%d face=%d vk=%.2f cx=%.1f cy=%.1f cell=%dx%d\n",
          f.len, f.dir, g.face, g.vk, g.cx, g.cy, L.cellW, L.cellH);
   for (int k = 0; k < n; ++k) {
-    char buf[8] = {0};
+    char buf[16] = {0};
     char32_t c = ps[k].ch;
-    if (c < 128) { buf[0] = (char)c; } else { buf[0] = '?'; }
+    if (c >= 0x20 && c < 127) {
+      buf[0] = (char)c;
+    } else {
+      snprintf(buf, sizeof(buf), "U+%04X", (unsigned)c);
+    }
     printf("  k=%d role=%d ch=%s bodyIdx=%d x=%.2f y=%.2f rot=%.2f s=%.2f\n",
            k, ps[k].role, buf, ps[k].bodyIdx, ps[k].x, ps[k].y, ps[k].rot, ps[k].s);
   }

@@ -32,36 +32,58 @@ static const char* skipWs(const char* p) {
 
 static bool parseValue(const char** pp, JsonVal& out);
 
+// 4 位十六进制 → 码点。返回 -1 表示不是合法的 4 个十六进制数字。
+static int hex4(const char* p) {
+  int code = 0;
+  for (int i = 0; i < 4; ++i) {
+    char c = p[i];
+    code <<= 4;
+    if (c >= '0' && c <= '9') code += c - '0';
+    else if (c >= 'a' && c <= 'f') code += c - 'a' + 10;
+    else if (c >= 'A' && c <= 'F') code += c - 'A' + 10;
+    else return -1;
+  }
+  return code;
+}
+
+static void utf8Append(std::string& out, unsigned code) {
+  if (code < 0x80) out += (char)code;
+  else if (code < 0x800) { out += (char)(0xC0 | (code >> 6)); out += (char)(0x80 | (code & 0x3F)); }
+  else { out += (char)(0xE0 | (code >> 12)); out += (char)(0x80 | ((code >> 6) & 0x3F)); out += (char)(0x80 | (code & 0x3F)); }
+}
+
 static bool parseString(const char** pp, std::string& out) {
   const char* p = *pp;
   if (*p != '"') return false;
   ++p;
   out.clear();
   while (*p && *p != '"') {
-    if (*p == '\\' && *(p + 1)) {
-      char esc = *(p + 1);
-      if (esc == 'n') out += '\n';
-      else if (esc == 't') out += '\t';
-      else if (esc == '"') out += '"';
-      else if (esc == '\\') out += '\\';
-      else if (esc == 'u' && *(p + 2) && *(p + 3) && *(p + 4) && *(p + 5)) {
-        // \uXXXX → UTF-8（只处理 BMP 基本多文种平面，足够鱼类符号）
-        unsigned code = 0;
-        for (int i = 2; i < 6; ++i) {
-          char c = *(p + i);
-          code <<= 4;
-          if (c >= '0' && c <= '9') code += c - '0';
-          else if (c >= 'a' && c <= 'f') code += c - 'a' + 10;
-          else if (c >= 'A' && c <= 'F') code += c - 'A' + 10;
+    if (*p != '\\' || !*(p + 1)) { out += *p++; continue; }
+    char esc = *(p + 1);
+    if (esc == 'n') { out += '\n'; p += 2; }
+    else if (esc == 't') { out += '\t'; p += 2; }
+    else if (esc == '"') { out += '"'; p += 2; }
+    else if (esc == '\\') { out += '\\'; p += 2; }
+    else if (esc == '/' ) { out += '/'; p += 2; }
+    else if (esc == 'u' && hex4(p + 2) >= 0) {
+      // \uXXXX → UTF-8。整段（反斜杠 + u + 4 位）共 6 个字符，必须一次跳完 ——
+      // 早先这里只跳 5 个再 += 2，等于多吃掉后面一个正常字符，鱼身会少一截。
+      unsigned code = (unsigned)hex4(p + 2);
+      p += 6;
+      // 成对代理（\uD83D\uDE00 这类）：够不到 BMP 以外，这里合并成合法码点
+      if (code >= 0xD800 && code <= 0xDBFF && p[0] == '\\' && p[1] == 'u') {
+        int lo = hex4(p + 2);
+        if (lo >= 0xDC00 && lo <= 0xDFFF) {
+          code = 0x10000 + ((code - 0xD800) << 10) + ((unsigned)lo - 0xDC00);
+          p += 6;
         }
-        if (code < 0x80) out += (char)code;
-        else if (code < 0x800) { out += (char)(0xC0 | (code >> 6)); out += (char)(0x80 | (code & 0x3F)); }
-        else { out += (char)(0xE0 | (code >> 12)); out += (char)(0x80 | ((code >> 6) & 0x3F)); out += (char)(0x80 | (code & 0x3F)); }
-        p += 5;
       }
-      p += 2;
+      if (code >= 0xD800 && code <= 0xDFFF) code = 0xFFFD; // 落单代理，不产生非法 UTF-8
+      utf8Append(out, code);
     } else {
-      out += *p++;
+      // 未知转义：原样保留那个字符，避免整串解析失败
+      out += esc;
+      p += 2;
     }
   }
   if (*p != '"') return false;
@@ -95,11 +117,7 @@ static bool parseObject(const char** pp, JsonVal& out) {
 
 static bool parseArray(const char** pp, JsonVal& out) {
   const char* p = skipWs(*pp);
-  if (*p != '[') {
-    FILE* dbg = fopen("debug-species.txt", "a");
-    if (dbg) { fprintf(dbg, "parseArray: expected [ but got '%c' at pos\n", *p); fclose(dbg); }
-    return false;
-  }
+  if (*p != '[') return false;
   ++p;
   out.type = JsonVal::Arr;
   p = skipWs(p);
@@ -118,10 +136,6 @@ static bool parseArray(const char** pp, JsonVal& out) {
 
 static bool parseValue(const char** pp, JsonVal& out) {
   const char* p = skipWs(*pp);
-  {
-    FILE* dbg = fopen("debug-species.txt", "a");
-    if (dbg) { fprintf(dbg, "parseValue: first char='%c' (0x%02X)\n", *p, (unsigned char)*p); fclose(dbg); }
-  }
   if (*p == '{') { bool ok = parseObject(&p, out); *pp = p; return ok; }
   if (*p == '[') { bool ok = parseArray(&p, out); *pp = p; return ok; }
   if (*p == '"') { out.type = JsonVal::Str; bool ok = parseString(&p, out.str); *pp = p; return ok; }
@@ -139,17 +153,22 @@ static bool parseValue(const char** pp, JsonVal& out) {
 }
 
 // ---------------------------------------------------------------- UTF-8 → char32_t
+// 控制字符（含 0）直接丢掉：鱼身里出现它们只会画成一片空白或方框。
 static void utf8ToBody(const std::string& s, char32_t* out, int& len, int maxLen) {
   len = 0;
   size_t i = 0;
+  auto push = [&](char32_t cp) {
+    if (cp < 0x20 || cp == 0x7F) return;
+    if (len < maxLen) out[len++] = cp;
+  };
   while (i < s.size() && len < maxLen) {
     unsigned char c = (unsigned char)s[i];
-    if (c < 0x80) { out[len++] = c; i += 1; }
+    if (c < 0x80) { push(c); i += 1; }
     else if ((c >> 5) == 0x6 && i + 1 < s.size()) {
-      out[len++] = ((c & 0x1F) << 6) | ((unsigned char)s[i + 1] & 0x3F);
+      push((char32_t)(((c & 0x1F) << 6) | ((unsigned char)s[i + 1] & 0x3F)));
       i += 2;
     } else if ((c >> 4) == 0xE && i + 2 < s.size()) {
-      out[len++] = ((c & 0x0F) << 12) | (((unsigned char)s[i + 1] & 0x3F) << 6) | ((unsigned char)s[i + 2] & 0x3F);
+      push((char32_t)(((c & 0x0F) << 12) | (((unsigned char)s[i + 1] & 0x3F) << 6) | ((unsigned char)s[i + 2] & 0x3F)));
       i += 3;
     } else { i += 1; }
   }
@@ -239,21 +258,8 @@ static u32 parseColor(const std::string& s) {
 static std::vector<std::string> g_keys;
 
 int loadSpeciesFromJson() {
-  FILE* dbg = fopen("debug-species.txt", "w");
-  if (dbg) {
-    std::wstring p = speciesPath();
-    char path[260];
-    wcstombs(path, p.c_str(), 260);
-    fprintf(dbg, "loadSpeciesFromJson called, path=%s\n", path);
-    fclose(dbg);
-  }
   FILE* f = _wfopen(speciesPath().c_str(), L"rb");
   if (!f) {
-    FILE* dbg2 = fopen("debug-species.txt", "a");
-    if (dbg2) {
-      fprintf(dbg2, "_wfopen failed, errno=%d\n", errno);
-      fclose(dbg2);
-    }
     writeDefaultTemplate();
     return 0; // 首次：用内置默认
   }
@@ -265,35 +271,13 @@ int loadSpeciesFromJson() {
   fread(&buf[0], 1, sz, f);
   fclose(f);
 
-  {
-    FILE* dbg3 = fopen("debug-species.txt", "a");
-    if (dbg3) {
-      fprintf(dbg3, "file size=%ld, first 80 chars: %.80s\n", sz, buf.c_str());
-      fclose(dbg3);
-    }
-  }
-
   JsonVal root;
   const char* p = buf.c_str();
-  if (!parseValue(&p, root) || root.type != JsonVal::Arr) {
-    FILE* dbg4 = fopen("debug-species.txt", "a");
-    if (dbg4) {
-      fprintf(dbg4, "JSON parse failed! root.type=%d, remaining at pos %ld\n", root.type, (long)(p - buf.c_str()));
-      fclose(dbg4);
-    }
-    return 0;
-  }
+  if (!parseValue(&p, root) || root.type != JsonVal::Arr) return 0;
 
   SPECIES.clear(); // JSON 解析成功时，用 JSON 数据替换内置默认
   g_keys.clear();
   int count = 0;
-  {
-    FILE* dbg = fopen("debug-species.txt", "w");
-    if (dbg) {
-      fprintf(dbg, "JSON loaded %zu items\n", root.arr.size());
-      fclose(dbg);
-    }
-  }
   for (const JsonVal& item : root.arr) {
     if (item.type != JsonVal::Obj) continue;
     const JsonVal* nameV = item.find("name");
@@ -321,7 +305,10 @@ int loadSpeciesFromJson() {
     // body 统一按「头 → 尾」存。老格式没有 bodyOrder 字段，是按「尾 → 头」写的，
     // 这里反转一次即可保持原有观感；新模板会写 "bodyOrder": "head"。
     if (!(orderV && orderV->str == "head")) std::reverse(sp.body, sp.body + sp.bodyLen);
-    if (bodyLen > 0) sp.bodyLen = bodyLen;
+    // bodyLen 只能「截短」，不能「拉长」：字符串里有几个字符就是几个。
+    // 早先无条件采用 JSON 里的 bodyLen，一旦两者对不上，多出来的位置就是
+    // SpeciesDef 里没初始化的码点，画出来是一个方框（鱼尾那截乱码就是这么来的）。
+    if (bodyLen > 0 && bodyLen < sp.bodyLen) sp.bodyLen = bodyLen;
     // 性格参数（可选，默认按索引取内置值）
     sp.temper = temperV ? (int)temperV->num : (count % 4);
     sp.sleepWeight = sleepWV ? sleepWV->num : 1.2;
@@ -329,13 +316,6 @@ int loadSpeciesFromJson() {
     sp.petHeartGap = petGapV ? petGapV->num : 0.8;
     SPECIES.push_back(sp);
     count++;
-    {
-      FILE* dbg = fopen("debug-species.txt", "a");
-      if (dbg) {
-        fprintf(dbg, "loaded[%d]: name=%s temper=%d bodyLen=%d\n", count - 1, sp.key, sp.temper, sp.bodyLen);
-        fclose(dbg);
-      }
-    }
   }
   return count;
 }

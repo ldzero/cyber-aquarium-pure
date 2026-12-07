@@ -103,10 +103,48 @@ const Glyph* Atlas::get(cpt cp) {
 
   static HDC sdc = nullptr;
   if (!sdc) sdc = CreateCompatibleDC(nullptr);
-  // 比例字形留一点余量给斜体/宽字，mono 就是一个整格
-  int W = mono ? cw : std::max(cw + 2, ch);
+  // 只查格高。注意不能查 cw：比例字体（菜单/帮助/状态栏）本来就是按字形步进走的，
+  // propAtlas 里 cw 有意留 0，当成非法值会把整套 UI 文字全部干掉。
+  if (ch <= 0) return nullptr;
+
+  // 先选上字体量一下这个字符到底多宽，再决定位图开多大。
+  // 等宽字库里绝大多数字符正好占满一格，但不是全部 —— 原因见下面 W 那段。
+  wchar_t buf[2] = {(wchar_t)(cp & 0xFFFF), 0};
+  HFONT f = makeFont(height, FW_NORMAL, mono);
+  HGDIOBJ oldF = SelectObject(sdc, f);
+  SIZE gsz = {0, 0};
+  GetTextExtentPoint32W(sdc, buf, 1, &gsz);
+  // 宽度超过一格 = 走了 font linking，步进是整两格。这类字形在这个像素高度下
+  // 笔画极细（彡 就是三根 1px 的斜线），符号鱼又要按墨迹高度往下缩，缩完就没了。
+  // 所以一律用粗体重烘一次，画出来才立得住；等宽字符宽度正好一格，不受影响。
+  if (mono && (int)gsz.cx > cw) {
+    HFONT fb = makeFont(height, FW_BOLD, mono);
+    if (fb) {
+      SelectObject(sdc, fb);
+      DeleteObject(f);
+      f = fb;
+      gsz.cx = 0;
+      GetTextExtentPoint32W(sdc, buf, 1, &gsz);
+    }
+  }
+  int adv = mono ? cw : std::max(1, (int)gsz.cx);
   int H = ch;
-  if (W <= 0 || H <= 0) return nullptr;
+
+  // mono 的位图宽度不能死锁在 cw。Consolas 里没有的字形（゜ U+309C、彡 U+5F61
+  // 这类 CJK / 假名区字符）GDI 会 font linking 到中文字体去画，步进是整整两格；
+  // 只给一格宽，右半边就被裁掉了 —— 小圆圈整个变白，三撇只剩左边一撇。
+  // 位图开够才画得全。adv 仍然报 cw（网格对齐不变），符号鱼那边是按墨迹中心
+  // 定位的，也不依赖这个宽度。
+  // 比例字体走另一条路：它本来就按字形步进画，没有「一格」的概念，只按高度开框。
+  int W;
+  if (mono) {
+    W = std::max(cw, (int)gsz.cx);
+    int cap = std::max(cw * 3, 64); // 兜底：再宽的字形也只给三格
+    if (W > cap) W = cap;
+  } else {
+    W = std::max(cw + 2, ch);
+  }
+  if (W <= 0 || H <= 0) { SelectObject(sdc, oldF); DeleteObject(f); return nullptr; }
 
   BITMAPINFO bi = {};
   bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -117,26 +155,21 @@ const Glyph* Atlas::get(cpt cp) {
   bi.bmiHeader.biCompression = BI_RGB;
   void* bits = nullptr;
   HBITMAP bmp = CreateDIBSection(sdc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
-  if (!bmp) return nullptr;
+  if (!bmp) { SelectObject(sdc, oldF); DeleteObject(f); return nullptr; }
   HGDIOBJ oldBmp = SelectObject(sdc, bmp);
   memset(bits, 0, (size_t)W * H * 4);
 
-  HFONT f = makeFont(height, FW_NORMAL, mono);
-  HGDIOBJ oldF = SelectObject(sdc, f);
   SetBkMode(sdc, TRANSPARENT);
   SetTextColor(sdc, RGB(255, 255, 255));
   SetBkColor(sdc, RGB(0, 0, 0));
 
   TEXTMETRICW tm = {};
   GetTextMetricsW(sdc, &tm);
-  wchar_t buf[2] = {(wchar_t)(cp & 0xFFFF), 0};
-  SIZE gsz = {0, 0};
-  GetTextExtentPoint32W(sdc, buf, 1, &gsz);
-  int adv = mono ? cw : std::max(1, (int)gsz.cx);
 
   int textH = tm.tmAscent + tm.tmDescent;
   int y = (H - textH) / 2;
-  int x = mono ? std::max(0, (W - std::min(adv, W)) / 2) : 0;
+  // 居中按字形真实宽度算。位图被放宽到两格时 x 就是 0，不会把字推到框外去。
+  int x = mono ? std::max(0, (W - std::min((int)gsz.cx, W)) / 2) : 0;
   TextOutW(sdc, x, y, buf, 1);
 
   // 取覆盖度：GDI 抗锯齿写的是灰度，取任一通道即可

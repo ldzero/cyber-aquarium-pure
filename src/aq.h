@@ -37,18 +37,10 @@ Layout layoutFor(const wchar_t* name);
 void renderModeSet(int m);
 int renderModeGet();
 
-// ---------------------------------------------------------------- 调色板（对应 app.js 的 P）
+// ---------------------------------------------------------------- 调色板
+// 画面里现在只有鱼自己产生的东西，所以调色板只剩这两项。
 namespace P {
-constexpr u32 frame = 0x1f8f8a, frameHi = 0x63f7e8;
-constexpr u32 fishA = 0x6ef9ff, fishB = 0xff8ada, fishC = 0xffe28a;
 constexpr u32 pellet = 0xffb347, bubble = 0x8fd8ff;
-constexpr u32 plant = 0x2fbf8f, plantDim = 0x1c6f5e;
-constexpr u32 hud = 0x9ffcff, hudWarn = 0xffc457, hudAlarm = 0xff6b6b;
-constexpr u32 seal = 0x17484d, dust = 0x1c6f74;
-constexpr u32 sand = 0x3ac4b0;
-// 螃蟹
-constexpr u32 crabClaw = 0xffb36b, crabBody = 0xff7a45, crabLeg = 0xc2643c;
-constexpr u32 crabEye = 0xffe9a8, crabEyeDim = 0xc9a06a, crabFlash = 0xffd166, crabSand = 0xa2705a;
 } // namespace P
 
 // ---------------------------------------------------------------- 生理常量（与 app.js 同值）
@@ -66,6 +58,19 @@ constexpr double SAT_SCARE_COST = 0.35;
 constexpr double SAT_MAX_SPEED = 14;
 constexpr double OFFLINE_SAT_RATE = 0.1;
 constexpr double FRAME_MS = 1000.0 / 15;
+
+// ---------------------------------------------------------------- 群游（boids）与转向
+// 三条力的权重：分离最重，否则整群会压成一个点；对齐只用来让同群「游得像一伙的」，
+// 给得太重会盖过导航，鱼会跟着群体一起撞墙；聚合居中。
+constexpr double FLOCK_RADIUS = 13.0;   // 感知半径（格），与旧群游半径一致
+constexpr double FLOCK_SEP_W  = 1.10;   // 分离
+constexpr double FLOCK_COH_W  = 0.70;   // 聚合
+constexpr double FLOCK_ALI_W  = 0.55;   // 对齐
+// 转向速率限制 —— 这才是「不掉头」的根，不是把群游力调小。
+// 89°/秒意味着 180° 折返至少要 2 秒：鱼只能打弯，不能当场折返。
+// 旧写法是「速度朝目标速度指数靠拢」，目标方向一旦落到身后，vx 三帧内就穿零翻转。
+constexpr double TURN_RATE_CRUISE = 1.55;  // rad/s
+constexpr double TURN_RATE_BURST  = 4.30;  // 冲刺时允许更急的弯
 
 // 气泡：全局生成预算 + 总量上限，避免受惊时铺满画面
 constexpr int BUBBLE_CAP = 12;
@@ -113,7 +118,7 @@ struct SpeciesDef {
   const char* key;          // 品种 ID（JSON 里的 name）
   double base, greed;       // 游速、贪吃系数
   u32 color;                // 体色 #rrggbb
-  char32_t body[12];        // 鱼身字符序列（第 1 个 = 鱼头，第 2 个 = 鱼眼，最后 2 个 = 鱼尾）
+  char32_t body[12] = {};   // 鱼身字符序列（第 1 个 = 鱼头，第 2 个 = 鱼眼，最后 2 个 = 鱼尾）
   int bodyLen;              // 体长（字符数）
   int temper;               // 性格索引（0=shy 1=still 2=calm 3=clown）
   double sleepWeight;       // 状态机里睡眠的权重
@@ -122,6 +127,9 @@ struct SpeciesDef {
 };
 extern std::vector<SpeciesDef> SPECIES;
 void initDefaultSpecies();   // 确保 SPECIES 有内置默认值（首次初始化用）
+// 按性格取品种。品种表按 species.json 里的书写顺序排列，**不是**按 temper 排的，
+// 所以 temper 不能直接当索引用（`SPECIES[T_CLOWN]` 是错的，取到的是第 4 个品种）。
+const SpeciesDef* speciesByTemper(int t);
 
 struct BodySize { int foodMin, foodMax; double sleepK, dropK, glowK, waterK; };
 BodySize bodySizeFor(int len);
@@ -220,17 +228,12 @@ struct Pellet {
   bool settled = false;
   int id = 0;
 };
-// depth 0=远 1=近：决定字号、亮度、上浮速度与摆动幅度，也决定绘制层
+// depth 0=远 1=近：决定字号、亮度、上浮速度与摆动幅度（画面上的纵深）
 struct Bubble {
   double x = 0, y = 0, vy = 0, wob = 0;
   double r = 1, depth = 0.5, age = 0;
-  // 来源：鱼吐的（含游动尾迹）还是气石冒的。纯净画面只留前者 ——
-  // 没有水草和沙床时，凭空从底部冒上来的气泡会读成「画面漏了」。
-  bool fromFish = false;
 };
-struct Dust { double x = 0, y = 0, vy = 0, a = 0; };
 struct Heart { double x = 0, y = 0, age = 0; };
-struct Puff { double x = 0, y = 0, age = 0; };
 
 // 死亡特效：鱼死后，组成鱼的每个符号变成独立碎片，慢慢落向缸底，
 // 落地后停留一会儿再淡出。它不是「布景」，所以纯净画面同样要画。
@@ -258,43 +261,25 @@ struct Model {
   int sizeIdx = 1; // 0 small 1 medium 2 large
   // 背景三档：0=深色不透明 / 1=半透明玻璃（带 alpha，桌面隐约透出）/ 2=全透明。
   // dark 只表示「要不要铺那块深色底板」，由 bgMode 派生（0/1 为 true，2 为 false），
-  // 老的绘制代码一律读 M.dark，不用关心三档差异。
+  // 绘制代码一律读 M.dark，不用关心三档差异。
   int bgMode = 0;
   bool dark = false;
   bool alwaysOnTop = true;
   bool scanline = false;
-  // 鱼的表示方式：true = 像素扫掠（连续脊椎，可蜿蜒）；false = 字形拼接（原版）
+  // 鱼的表示方式：true = 像素扫掠（连续脊椎，可蜿蜒）；false = 字形拼接。
+  // 字形拼接时 glyphMotion 再决定要不要「逐字位移/旋转/等比缩放」的动态。
+  // 两者**互斥**，统一走 renderModeSet()，别单独赋值。
   bool pixelFish = false;
-  // 字形拼接时是否启用「逐字位移/旋转/等比缩放」的动态（移植自 fishlab）。
-  // 关掉就退回原来整串钉在字符网格上的画法，方便 A/B 对比。
-  // 注意：和 pixelFish 是**互斥**的，都通过 renderModeSet() 改，别单独赋值。
   bool glyphMotion = true;
-  // 纯净画面：画布上只画鱼（和鱼自己吐的泡），不画水面/水草/沙床/螃蟹/HUD/边框。
-  // 这是「只保留鱼」的展示模式，也是现在默认的画面。
-  bool minimal = true;
   // 死亡规则：0=温和（老死 + 长期饿死） 1=只老死 2=不死亡（只衰老）
   int deathRule = DR_GENTLE;
   // 生物
   std::vector<Fish> fish;
-  Crab crab;
-  std::vector<Plant> plants;
   std::vector<Pellet> pellets;
   std::vector<Bubble> bubbles;
-  std::vector<Dust> dust;
   std::vector<Heart> hearts;
-  std::vector<Puff> puffs;
   std::vector<DeathGlyph> deathGlyphs;
-  // 布景
-  int sandSeed = 421;
   double t = 0;
-  double freshT = 0, pearlT = 0, surfaceKick = 0, surfaceCenter = COLS / 2.0;
-  double tilt = 0, heave = 0;
-  struct { double vx = 0, vy = 0, energy = 0; } water;
-  // 气泡预算与气石（固定冒泡点，给画面留节奏）
-  double bubbleBudget = 2.0;
-  struct Vent { double x = 0, t = 0; };
-  Vent vents[3];
-  int ventN = 0;
   // 光标（格坐标）
   struct { double x = -1, y = -1; bool inside = false; double stamp = 0; } cursor;
   // 交互状态
@@ -304,7 +289,7 @@ struct Model {
   int taggedFish = -1;
   double tagUntil = 0;
   // 统计（自检/基准用）
-  int feeds = 0, scares = 0, pets = 0, pinches = 0, frames = 0;
+  int feeds = 0, scares = 0, pets = 0, frames = 0;
   double breedCd = 0; // 全局繁殖间隔：避免刚死一条就立刻补满
   double lastStepMs = 0, lastPaintMs = 0;
   double qpcFreq = 1000.0;
@@ -339,16 +324,11 @@ void spawnHeart(double x, double y); // 生育/抚摸共用的爱心生成
 void clickAt(double col, double row);   // 格坐标
 void feedAt(double col, double row);
 void scareFish(Fish& f);
-void pinchCrab();
+// 鱼×鱼软分离。主循环在行为更新之后再跑一遍（strength < 1）：
+// 追食是直接改位置的，会盖掉前面的分离结果，不补一次就会贴着食物叠着游。
+void separateFish(double dt, double strength = 1.0);
 void pourAll();
-void stirWater(double power);
-void seedPlants();
-void seedDust();
-void seedVents();
 Fish* fishAt(int col, int row);
-bool crabAt(int col, int row);
-bool teasingCrab();
-double crabCX();            // 螃蟹几何中心（格坐标）
 
 // 生命周期（渲染/存档共用）
 double fishBodyScale(const Fish& f);  // 体型缩放：幼鱼 < 1，成鱼 = 1
@@ -357,7 +337,9 @@ void spawnDeathGlyphs(const Fish& f); // 鱼死亡时把鱼身符号拆成掉落
 
 // 模块内部接口（拆分后跨文件用，不对外）
 void stepFish(Fish& f, double dt);
-void stepCrab(double dt);
+// boids 三条力的合成结果（期望方向上的偏置，未归一化）。拆出来是为了能被自检直接调用：
+// 转向受 90°/秒 限制，靠「鱼有没有游到一起」来断言，测的其实是转向速率而不是群游。
+void flockForce(const Fish& f, double& fx, double& fy);
 
 // 渲染用：把一条鱼展开成「每列字形 + 每列纵向偏移（行）」，绘制与辉光共用同一份结果
 int fishRender(const Fish& f, char32_t* out, int* dr);
@@ -370,9 +352,6 @@ char32_t mirrorFishChar(char32_t c);
 // 与字符渲染共用同一份运动状态，只换身体的表示方式，切换开关不改变行为。
 // 脊椎参数 s∈[0,1]：0 = 头，1 = 尾。
 void fishSpine(const Fish& f, int n, double* sx, double* sy, double* sh);
-
-// 水草在归一化高度 t∈(0,1] 处的横向偏移（格）。绘制与诊断共用，避免两份实现漂移。
-double plantBend(const Plant& pl, double t);
 
 // 存档
 bool stateLoad();
@@ -452,7 +431,7 @@ void fbMaskXform(FrameBuffer& fb, const uint8_t* a, int w, int h, double mcx, do
 
 // ---------------------------------------------------------------- 菜单与覆盖层
 enum MenuId {
-  MI_STATUS = 0, MI_FEED, MI_ADD, MI_REMOVE, MI_FRESH, MI_PLANTS, MI_DEATH,
+  MI_STATUS = 0, MI_FEED, MI_ADD, MI_REMOVE, MI_FRESH, MI_DEATH,
   MI_SIZE, MI_BGMODE, MI_SCANLINE, MI_PIXELFISH, MI_GLYPHMOTION, MI_TOP, MI_HELP, MI_QUIT, MI_COUNT
 };
 struct MenuState {

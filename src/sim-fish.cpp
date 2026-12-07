@@ -4,6 +4,9 @@
 // 鱼的绘制（字符展开/像素脊椎/符号鱼动态）在 draw.cpp / glyphfish.cpp。
 #include "aq.h"
 
+// 转角归一到 (-π, π] 用；限定在本文件，不去污染 aq.h。
+namespace { constexpr double kPi = 3.14159265358979323846; }
+
 // ---------------------------------------------------------------- 生成
 static int nextId() {
   int id = 1;
@@ -15,9 +18,10 @@ static int nextId() {
   }
 }
 
-// 按品种生成一条鱼并放进缸里。allowVariant=false 时不做随机变体，
-// 用于「按配置逐个出生」，保证开局看到的确实是配置里的那几条。
-static void spawnFishFrom(const SpeciesDef& sp, double satiety, bool allowVariant) {
+// 按品种生成一条鱼并放进缸里。鱼身一律照抄品种表：
+// 这里曾经有一个「calm 有 40% 概率变成写死的 <))@><」的随机变体，
+// 会把 species.json 里配好的鱼身顶掉，使用者无从判断到底是配置错了还是程序在乱来，已删除。
+static void spawnFishFrom(const SpeciesDef& sp, double satiety) {
   int t = (int)sp.temper;
   if (t > 3) t = 3;
   Fish f;
@@ -26,23 +30,6 @@ static void spawnFishFrom(const SpeciesDef& sp, double satiety, bool allowVarian
   f.greed = sp.greed * rnd(0.92, 1.12);
   f.len = sp.bodyLen;
   for (int i = 0; i < f.len; ++i) f.body[i] = sp.body[i];
-  // 调试输出：打印鱼的实际字形到文件
-  {
-    FILE* dbg = fopen("debug-fish.txt", "a");
-    if (dbg) {
-      char line[128];
-      int off = wsprintfA(line, "temper=%d name=%s bodyLen=%d body=", t, sp.key, f.len);
-      for (int i = 0; i < f.len && i < 10; ++i) off += wsprintfA(line + off, "%C", (unsigned)f.body[i]);
-      wsprintfA(line + off, "\n");
-      fputs(line, dbg);
-      fclose(dbg);
-    }
-  }
-  if (allowVariant && t == T_CALM && rnd(0, 1) < 0.4) {
-    const char32_t curl[] = U"<))@><";
-    f.len = 6;
-    for (int i = 0; i < 6; ++i) f.body[i] = curl[i];
-  }
   f.satiety = satiety >= 0 ? satiety : tankSat();
   f.seed = rnd(0, 6.28);
   // 生命周期：刚出生的鱼是幼鱼，寿命随机，保证同一批鱼不会同时老死
@@ -80,7 +67,10 @@ static void spawnFishFrom(const SpeciesDef& sp, double satiety, bool allowVarian
     double r = rnd(0, 1);
     if (r < 0.4) {
       f.paint = PAINT_MONO;
-      f.idCol[0] = t == T_SHY ? 0x6ef9ff : t == T_STILL ? 0xff8ada : 0xffe28a;
+      // 单色直接取品种表里的 color。早先这里写死成
+      // `t == T_SHY ? 0x6ef9ff : t == T_STILL ? 0xff8ada : 0xffe28a`，
+      // 与默认配色恰好一致，所以一直没被发现 —— 但改 species.json 的 color 对单色鱼无效。
+      f.idCol[0] = sp.color;
       for (int i = 0; i < f.len; ++i) f.idCol[i] = f.idCol[0];
     } else if (r < 0.7) {
       f.paint = PAINT_DUO;
@@ -99,7 +89,7 @@ static void spawnFishFrom(const SpeciesDef& sp, double satiety, bool allowVarian
 void addFishSpecies(int idx, double satiety) {
   if ((int)M.fish.size() >= FISH_MAX || SPECIES.empty()) return;
   int i = idx < 0 ? 0 : (idx >= (int)SPECIES.size() ? (int)SPECIES.size() - 1 : idx);
-  spawnFishFrom(SPECIES[i], satiety, false);
+  spawnFishFrom(SPECIES[i], satiety);
 }
 
 void addFish(int temper, double satiety) {
@@ -119,7 +109,7 @@ void addFish(int temper, double satiety) {
     }
   }
   if (!sp) sp = &SPECIES[std::min((int)t, (int)SPECIES.size() - 1)];
-  spawnFishFrom(*sp, satiety, true);
+  spawnFishFrom(*sp, satiety);
 }
 
 // ---------------------------------------------------------------- 查询
@@ -332,7 +322,7 @@ void stepReproduce(double dt) {
         double r = rnd(0, 1);
         if (r < 0.4) {
           kid.paint = PAINT_MONO;
-          kid.idCol[0] = kid.temper == T_SHY ? 0x6ef9ff : kid.temper == T_STILL ? 0xff8ada : 0xffe28a;
+          kid.idCol[0] = sp->color; // 与出生一致：单色取品种表的 color
           for (int k = 0; k < kid.len; ++k) kid.idCol[k] = kid.idCol[0];
         } else if (r < 0.7) {
           kid.paint = PAINT_DUO;
@@ -480,18 +470,7 @@ static bool cursorPull(Fish& f, double dt) {
     return true;
   }
   if (f.temper == T_CLOWN) {
-    if (teasingCrab()) {
-      f.orbit = 0;
-      if (dist < 6) {
-        f.dir = vx > 0 ? 1 : -1;
-        f.x += f.dir * base * 1.1 * dt;
-        f.y += (vy > 0 ? 1 : -1) * 0.4 * dt;
-        f.mode = F_CRUISE;
-        f.modeT = std::max(f.modeT, 1.0);
-        return true;
-      }
-      return false;
-    }
+    // 小丑鱼好奇心最重：光标一进来就绕着转，靠得越近转得越急
     if (dist > 14) { f.orbit = 0; return false; }
     if (!f.orbit) f.orbit = rnd(0, 1) < 0.5 ? 1 : -1;
     double r = std::max(dist, 0.001);
@@ -522,6 +501,15 @@ static bool cursorPull(Fish& f, double dt) {
 // 这是「不再走固定直线、每次落点都一样」的关键——路径变成弧线，落点每轮都不同。
 static void pickWay(Fish& f) {
   double bx = f.x, by = f.y, bestD = -1;
+  double lastX = f.x, lastY = f.y;
+  // 群游的重心：只用来给候选点加权（见下面 0.5 那一项）
+  double gcx = 0, gcy = 0;
+  int gn = 0;
+  for (const Fish& o : M.fish) {
+    if (&o == &f || o.dying > 0) continue;
+    gcx += o.x; gcy += o.y; ++gn;
+  }
+  if (gn) { gcx /= gn; gcy /= gn; }
   // 约一半的航点故意选在「另一半水深」：这样鱼会真的横穿水层，
   // 而不是永远在自己那两三行里来回，纵向跨度才有变化
   bool crossLayer = rnd(0, 1) < 0.55;
@@ -534,68 +522,156 @@ static void pickWay(Fish& f) {
   for (int i = 0; i < 7; ++i) {
     double nx = rnd(1.2, COLS - f.len - 1.2);
     double ny = rnd(yLo, yHi);
+    lastX = nx; lastY = ny; // 兜底候选：万一全被下面的前向过滤挡掉，用它顶上，别退化成「航点=自己」
+    // 「挑最远的点」这条规则本身偏向身后：鱼正朝前游，最远的落点天然在反方向，
+    // 换一次航点就有一半概率当场掉头（实测 47.5%）。正后方超过 2.5 格的候选直接丢掉，
+    // 只留前向扇区（略偏后可以接受，转身幅度小、看上去像在打弯而不是折返）。
+    if ((nx - f.x) * f.dir < -2.5) continue;
     double d = std::fabs(nx - f.x) + std::fabs(ny - f.y) * 0.85;
+    if (gn) {
+      // 群游：挑点时就往同伴重心那边偏一点，而不是巡游途中每帧改写航点。
+      // 途中改写会把航点拖到鱼身后，鱼为了追群立刻掉头 —— 这是掉头的另一个来源。
+      double dc = std::fabs(nx - gcx) + std::fabs(ny - gcy) * 0.85;
+      d -= 0.5 * dc;
+    }
     if (d > bestD) { bestD = d; bx = nx; by = ny; }
-    if (d > 13) { bx = nx; by = ny; break; }
+    if (d > 13) break; // 只跳出循环、不覆盖：多比较几个候选，避免「第一个够远的就是最终点」
   }
+  if (bestD < 0) { bx = lastX; by = lastY; }
   f.wx = bx;
   f.wy = by;
   f.hasWay = true;
   f.wayT = rnd(8, 15);
 }
 
-// 速度朝「指向航点的目标速度」指数靠拢 → 转向有惯性，走弧线而不是折线
-static void steerTo(Fish& f, double sp, double dt, double accel) {
+// 速度朝「指向航点的目标速度」靠拢，但**朝向每帧被转向速率限制住** → 走弧线，
+// 而且任何一次方向反转都必须是花时间的真转弯，不会当场折返。
+static void steerTo(Fish& f, double sp, double dt, double accel, double turn, bool flock) {
   if (!f.hasWay || f.wayT <= 0) pickWay(f);
   double ux = f.wx - f.x, uy = f.wy - f.y;
   double d = std::sqrt(ux * ux + uy * uy);
-  if (d < 1.1) { pickWay(f); ux = f.wx - f.x; uy = f.wy - f.y; d = std::sqrt(ux * ux + uy * uy); }
+  // 到点判定除了「进 1.1 格」，还要认「已经越过」：带着惯性的鱼会绕着航点转圈，
+  // 永远进不去那 1.1 格半径，只能等 wayT 超时换点（实测超时 117 次 vs 到点 64 次）。
+  // 换点频率翻倍 = 掉头机会翻倍。
+  bool past = f.hasWay && (f.wx - f.x) * f.vx + (f.wy - f.y) * f.vy < 0 && d < 4.0;
+  if (d < 1.1 || past) { pickWay(f); ux = f.wx - f.x; uy = f.wy - f.y; d = std::sqrt(ux * ux + uy * uy); }
   if (d < 0.001) { ux = (double)f.dir; uy = 0; d = 1; }
   ux /= d; uy /= d;
 
-  double k = 1.0 - std::exp(-accel * dt);
-  f.vx += (ux * sp - f.vx) * k;
-  f.vy += (uy * sp * 0.70 - f.vy) * k; // 纵向给七成：横着游为主，但上下也敢走
+  // 群游：把 boids 的三条力叠到导航方向上，再重新单位化。
+  // 这是整条链路里唯一「会改变去向」的地方，重心在后面时鱼也只是转个大弯过去。
+  if (flock) {
+    double gx = 0, gy = 0;
+    flockForce(f, gx, gy);
+    ux += gx;
+    uy += gy;
+    const double n = std::sqrt(ux * ux + uy * uy);
+    if (n > 0.001) { ux /= n; uy /= n; }
+  }
+
+  const double tvx = ux * sp;
+  const double tvy = uy * sp * 0.70; // 纵向给七成：横着游为主，但上下也敢走
+  const double tvm = std::sqrt(tvx * tvx + tvy * tvy);
+
+  const double vm = std::sqrt(f.vx * f.vx + f.vy * f.vy);
+  if (vm < 0.02) {
+    // 停住/刚出生的鱼没有可转的朝向，直接给目标速度
+    f.vx = tvx;
+    f.vy = tvy;
+  } else {
+    // 朝向：从当前速度角朝目标角转，每帧最多 turn*dt 弧度。
+    const double a0 = std::atan2(f.vy, f.vx);
+    const double a1 = std::atan2(tvy, tvx);
+    double da = a1 - a0;
+    while (da > kPi) da -= 2 * kPi;
+    while (da < -kPi) da += 2 * kPi;
+    const double maxTurn = turn * dt;
+    if (da > maxTurn) da = maxTurn;
+    else if (da < -maxTurn) da = -maxTurn;
+    const double a = a0 + da;
+    // 速率：单独朝目标速率靠拢，和转向解耦，这样「转弯时明显减速」不会发生
+    const double k = 1.0 - std::exp(-accel * dt);
+    const double spd = vm + (tvm - vm) * k;
+    f.vx = std::cos(a) * spd;
+    f.vy = std::sin(a) * spd;
+  }
   f.x += f.vx * dt;
   f.y += f.vy * dt;
   f.wayT -= dt;
-  if (std::fabs(f.vx) > 0.10) f.dir = f.vx > 0 ? 1 : -1;
+  // 朝向只在「横向速度确实指向另一边」时才改。阈值 0.22：vx 在 0 附近抖一抖就翻身的
+  // 话，每次都要播 0.5 秒压缩动画，观感上就是「鱼老在掉头」。
+  if (std::fabs(f.vx) > 0.22 && ((f.vx > 0 ? 1 : -1) != f.dir)) f.dir = f.vx > 0 ? 1 : -1;
 
+  // 撞墙反弹不受转向限制：玻璃是真的硬，这里瞬间掉头才对。
   if (f.x < 0.4) { f.x = 0.4; f.vx = std::fabs(f.vx); pickWay(f); }
   else if (f.x > COLS - f.len - 0.4) { f.x = COLS - f.len - 0.4; f.vx = -std::fabs(f.vx); pickWay(f); }
   if (f.y < WATER_TOP + 1.3) { f.y = WATER_TOP + 1.3; if (f.vy < 0) f.vy = std::fabs(f.vy); }
   else if (f.y > WATER_BOTTOM - 0.4) { f.y = WATER_BOTTOM - 0.4; if (f.vy > 0) f.vy = -std::fabs(f.vy); }
 }
 
-// ---------------------------------------------------------------- 群游
-// boids-lite：只补「聚合 + 对齐」两条，分离已经由 sim-env 的软分离负责。
-// 同性格的同伴贴得紧，异性格的只肯松松跟一段，胆小的不爱凑热闹。
-// 做法是把航点往同伴重心拉一点、纵向速度朝群体平均靠——不直接改位置，
-// 每条鱼自己的路线还在，不会整群糊成一个点。
-static void schoolWith(Fish& f, double dt) {
-  double cx = 0, cy = 0, avy = 0, wsum = 0;
-  const double fx = f.x + f.len * 0.5;
+// ---------------------------------------------------------------- 群游（boids）
+// 三条力：分离 / 聚合 / 对齐。输出是「期望方向」上的一个偏置向量，由 steerTo 叠到
+// 导航方向上，再统一过转向速率限制 —— 这样一来群游只会让鱼「打弯」，不会让它当场折返。
+//
+// 这里不再碰航点坐标。旧做法是每帧把 wx/wy 往同伴重心挪 26%，航点会一步跳到鱼身后，
+// 鱼为了追它 vx 立刻穿零翻身，实测掉头 25 次/分，其中 85% 是「航点在身后」。
+// 同性格的同伴贴得紧，异性格的只肯松松跟一段，胆小的不爱凑热闹（权重沿用旧值）。
+void flockForce(const Fish& f, double& fx, double& fy) {
+  fx = 0.0;
+  fy = 0.0;
+  double cx = 0, cy = 0, wsum = 0;
+  double avx = 0, avy = 0;
+  const double fcx = f.x + f.len * 0.5;
   for (const Fish& o : M.fish) {
     if (&o == &f) continue;
-    if (o.mode == F_SLEEP || o.falling || o.returning || o.scare > 0 || o.petT > 0 || o.dying > 0) continue;
-    double dx = (o.x + o.len * 0.5) - fx, dy = o.y - f.y;
-    double d = std::sqrt(dx * dx + dy * dy);
-    if (d > 13.0) continue;
+    if (o.mode == F_SLEEP || o.falling || o.returning || o.scare > 0 || o.petT > 0 || o.dying > 0)
+      continue;
+    const double dx = (o.x + o.len * 0.5) - fcx, dy = o.y - f.y;
+    const double d = std::sqrt(dx * dx + dy * dy);
+    if (d > FLOCK_RADIUS) continue;
     double w = (o.temper == f.temper) ? 1.0 : 0.45;
     if (f.temper == T_SHY) w *= 0.5;
+
+    // 分离：个人空间内「越近越强」。半径跟体长走 —— 8 字符的鱼视觉长度就有 7.36 格，
+    // 写死成 4.6 格两条大鱼照样叠在一起。
+    const double personal = (f.len + o.len) * 0.5 * 0.92 * 1.02;
+    if (d < personal && d > 0.001) {
+      const double k = 1.0 - d / personal;
+      fx -= dx / d * k * FLOCK_SEP_W;
+      fy -= dy / d * k * FLOCK_SEP_W;
+    }
+    if (d <= 0.001) continue;
     cx += o.x * w;
     cy += o.y * w;
-    avy += o.vy * w;
+    // 对齐：朝同伴的「单位速度方向」聚合，而不是朝原始 vy 平均。
+    // 旧写法 f.vy += (平均 vy - f.vy) 在两条鱼反相时会互相追对方的速度，形成正反馈：
+    // 实测纵距在 3~7 格之间来回跳、根本不收敛（鱼少的时候最明显）。改成方向平均后
+    // 这项只表示「大家往哪边游」，不会再自激。
+    const double ov = std::sqrt(o.vx * o.vx + o.vy * o.vy);
+    if (ov > 0.05) {
+      avx += o.vx / ov * w;
+      avy += o.vy / ov * w;
+    }
     wsum += w;
   }
-  if (wsum <= 0) return;
-  cx /= wsum; cy /= wsum; avy /= wsum;
-  // 聚合：航点朝重心偏 35%，离得越远拉得越狠（上限 1 倍）
-  double dc = std::sqrt((cx - f.x) * (cx - f.x) + (cy - f.y) * (cy - f.y));
-  double pull = 0.35 * std::min(1.0, dc / 9.0);
-  if (f.hasWay) { f.wx += (cx - f.wx) * pull; f.wy += (cy - f.wy) * pull; }
-  // 对齐：只对齐纵向节奏；横向仍交给各自航点，否则整群会压成一条横线
-  f.vy += (avy - f.vy) * std::min(1.0, dt * 1.2) * 0.6;
+  if (wsum <= 0.0) return;
+
+  // 聚合：朝同伴重心，越远拉得越狠（封顶 1，避免远距离时力大到失控）。
+  cx /= wsum;
+  cy /= wsum;
+  const double gx = cx - f.x, gy = cy - f.y;
+  const double gd = std::sqrt(gx * gx + gy * gy);
+  if (gd > 0.001) {
+    const double k = std::min(1.0, gd / 9.0);
+    fx += gx / gd * k * FLOCK_COH_W;
+    fy += gy / gd * k * FLOCK_COH_W;
+  }
+  // 对齐：同伴方向平均后单位化，量级与聚合同阶。
+  const double an = std::sqrt(avx * avx + avy * avy);
+  if (an > 0.05) {
+    fx += avx / an * FLOCK_ALI_W;
+    fy += avy / an * FLOCK_ALI_W;
+  }
 }
 
 // 鱼的每帧步进（由 sim.cpp 的主循环调用）
@@ -763,8 +839,11 @@ void stepFish(Fish& f, double dt) {
         double od = std::fabs(p.x - (o.x + o.len * 0.5)) + std::fabs(p.y - o.y) * 0.6;
         int ot = hungerTier(o);
         double orange = ot >= 2 ? 22 : (ot == 1 ? 14 : (o.satiety > 70 ? 5 : 9));
-        // 对方已经认领、而且比我近：让出去
-        if (o.aimPellet == p.id && o.aimT > 0 && od < d) { taken = true; break; }
+        // 对方已经认领：比我近就让；距离差不多时用 seed 定序决出唯一的主人
+        // （不用 id —— 小丑鱼的 id 恒为 1，多条小丑之间定不出序）。
+        if (o.aimPellet == p.id && o.aimT > 0) {
+          if (od < d || (std::fabs(od - d) < 0.8 && o.seed < f.seed)) { taken = true; break; }
+        }
         if (od < orange && od + 0.8 < d) { taken = true; break; }
       }
       if (taken) continue;
@@ -831,8 +910,7 @@ void stepFish(Fish& f, double dt) {
       f.effortT -= dt;
       if (f.effortT <= 0) { f.effortTarget = rnd(0.55, 1.32); f.effortT = rnd(0.45, 1.5); }
       f.effort += (f.effortTarget - f.effort) * std::min(1.0, dt * 3.6);
-      steerTo(f, f.base * speedMul * f.effort, dt, 2.6);
-      schoolWith(f, dt);
+      steerTo(f, f.base * speedMul * f.effort, dt, 2.6, TURN_RATE_CRUISE, true);
       break;
     }
     case F_IDLE:
@@ -847,7 +925,7 @@ void stepFish(Fish& f, double dt) {
       f.effortT -= dt;
       if (f.effortT <= 0) { f.effortTarget = rnd(1.2, 1.6); f.effortT = rnd(0.5, 1.1); }
       f.effort += (f.effortTarget - f.effort) * std::min(1.0, dt * 5.0);
-      steerTo(f, f.base * speedMul * 2.6, dt, 4.6);
+      steerTo(f, f.base * speedMul * 2.6, dt, 4.6, TURN_RATE_BURST, false);
       break;
     }
     case F_SLEEP:

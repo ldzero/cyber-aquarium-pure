@@ -25,7 +25,6 @@ static const Item ITEMS[] = {
   {R_ACTION, MI_REMOVE,   L"捞走一条鱼"},
   {R_SEP, 0, nullptr},
   {R_ACTION, MI_FRESH,    L"换一缸清水"},
-  {R_ACTION, MI_PLANTS,   L"换一缸水草"},
   {R_ACTION, MI_DEATH,    L"死亡规则"},
   {R_SEP, 0, nullptr},
   {R_INLINE, MI_SIZE,     L"尺寸"},
@@ -247,7 +246,6 @@ void menuInvoke(int id) {
       if (M.fish.size() > 1) M.fish.pop_back();
       break;
     case MI_FRESH: pourAll(); break;
-    case MI_PLANTS: seedPlants(); seedDust(); break;
     case MI_DEATH:
       // 温和 → 只老死 → 不死亡 → 温和
       M.deathRule = (M.deathRule + 1) % 3;
@@ -388,14 +386,14 @@ static void drawStatus(FrameBuffer& fb) {
 
 // ---------------------------------------------------------------- 手册
 static const wchar_t* HELP_LINES[] = {
-  L"点水面     撒 1~3 颗鱼食",
   L"点鱼       受惊窜走，闪白",
   L"按住鱼     摸 0.5 秒出爱心",
-  L"点螃蟹     夹人，85% 顺手换行",
-  L"按住空白   拖动整个窗口（带水流）",
+  L"点空白     撒 1~3 颗鱼食（深色/玻璃背景）",
+  L"按住拖动   移动整个鱼缸",
+  L"右键       打开菜单",
   L"右键鱼     浮出 SAT 标签 4 秒",
-  L"右键空白   打开这堆菜单",
   L"Esc        关闭菜单与面板",
+  L"菜单首项   查看每条鱼的饥饿/心情/亲密/年龄",
 };
 static const int HELP_N = 8;
 
@@ -500,7 +498,6 @@ int menuSelfTest() {
     MENU.open = true;
     MENU.hover = -1;
     MENU.hoverSub = -1;
-    Geom g = geom();
     Rect p = panelRect(menuWidth(), menuHeight());
     std::vector<Row> rows;
     buildRows(rows, p);

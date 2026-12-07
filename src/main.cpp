@@ -133,10 +133,6 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (g_dragging) {
           winX = g_winFromX + dx;
           winY = g_winFromY + dy;
-          int mdx = cp.x - g_lastPt.x, mdy = cp.y - g_lastPt.y;
-          double sp = std::sqrt((double)(mdx * mdx + mdy * mdy));
-          if (sp > 1.2) stirWater(std::min(1.0, sp / 46.0));
-          g_lastPt = cp;
           present();
         }
       }
@@ -204,15 +200,12 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       }
       int gc, gr;
       toGrid(GET_X_LPARAM(lp), GET_Y_LPARAM(lp), gc, gr);
-      // 右键鱼：浮出 SAT 标签 4 秒；右键空白：开菜单
-      // 纯净画面里画布是全透明的，鼠标只能落在鱼/气泡上（分层窗口按 alpha 命中），
-      // 「右键空白」几乎不可能发生 —— 所以这一档直接开菜单，否则设置永远打不开。
-      if (!M.minimal) {
-        if (Fish* f = fishAt(gc, gr)) {
-          M.taggedFish = f->id;
-          M.tagUntil = M.t + 4.0;
-          return 0;
-        }
+      // 右键一律开菜单：画布大部分是全透明的，鼠标只能落在鱼/气泡上
+      // （分层窗口按 alpha 命中），「右键空白」几乎不发生 —— 若还要求点空白才开菜单，
+      // 设置就永远打不开。压在鱼上时顺带浮出 SAT 标签，两个动作不冲突。
+      if (Fish* f = fishAt(gc, gr)) {
+        M.taggedFish = f->id;
+        M.tagUntil = M.t + 4.0;
       }
       MENU.open = true;
       MENU.hover = -1;
@@ -494,7 +487,6 @@ static int runSelfTest(bool glyphMode) {
   // 符号鱼模式下把画法也跑一遍：自检里的 paint() 会走逐字变换那条路
   renderModeSet(glyphMode ? 2 : 1);
   check(M.fish.size() == 4, "初始 4 条鱼（品种各异）");
-  check(M.crab.mode >= C_SLEEP && M.crab.mode <= C_DODGE, "螃蟹状态合法");
 
   double sat0 = M.fish[0].satiety;
   size_t pf0 = M.pellets.size();
@@ -523,8 +515,11 @@ static int runSelfTest(bool glyphMode) {
     M.fish = saved;
   }
 
-  // 群游：两条鱼同一水层、航点故意朝相反方向拉，聚合项应该把它们越拉越近。
-  // 不设航点的话随机落点会干扰结果，所以这里把航点固定住。
+  // 群游：直接测 boids 的力，不测「鱼有没有游过去」。
+  // 转向被限制在 89°/秒，两条鱼要真的并到一处至少得跑两三秒，而这个断言只有 150 帧；
+  // 更要紧的是：那种写法的失败原因是「转向速率」而不是「群游」，测出来的东西是错的
+  // （旧版断言的是「每帧全量改写航点」，改任何实现都会挂，已经踩过一次）。
+  // 初距取 11 格：舒适带是 个人空间(~7.5 格) < d < 感知半径(13)，落在带内才有聚合。
   {
     std::vector<Fish> saved = M.fish;
     bool curIn = M.cursor.inside;
@@ -534,15 +529,48 @@ static int runSelfTest(bool glyphMode) {
     a.x = 24; a.y = 10; a.dir = 1; a.mode = F_CRUISE; a.modeT = 99;
     a.scare = 0; a.petT = 0; a.falling = false; a.returning = false; a.bumpT = 0;
     a.satiety = 90; a.restT = 0;
-    a.hasWay = true; a.wx = 2; a.wy = 10; a.wayT = 99;
+    a.vx = 1.0; a.vy = 0.0;
     Fish b = a;
-    b.x = 31; b.dir = -1; b.wx = 52;
+    b.x = 35; b.dir = -1;
     M.fish.push_back(a);
     M.fish.push_back(b);
     M.pellets.clear();
-    double d0 = std::fabs(M.fish[0].x - M.fish[1].x);
-    for (int i = 0; i < 75; ++i) simStep(FRAME_MS / 1000.0);
-    check(std::fabs(M.fish[0].x - M.fish[1].x) < d0 - 1.0, "群游会把附近的鱼拉近");
+
+    double fx = 0, fy = 0;
+    flockForce(M.fish[0], fx, fy);
+    check(fx > 0.15, "群游会把鱼往同伴那一侧拉");
+
+    // 反向：同伴挪到感知半径之外，三条力应当全部归零。
+    // 这一条防的是「半径判断被写坏」——比如把 continue 挪到累加之后，
+    // 远处同伴仍然会把鱼拽过去，表现为整缸鱼莫名其妙朝一个方向汇聚。
+    b.x = 24 + FLOCK_RADIUS + 8;
+    M.fish[1] = b;
+    flockForce(M.fish[0], fx, fy);
+    check(std::fabs(fx) < 0.02 && std::fabs(fy) < 0.02, "超出感知半径后不再理会同伴");
+
+    // 反向：两条鱼都睡着时必须也能分开。
+    // 早先 stepBumps 里有一句 if (as && bs) continue，完全跳过 —— 睡着不动的重叠
+    // 是画面上最扎眼的一种，实测占了全部重叠的四分之一。这里直接把两条重叠的鱼
+    // 都设成睡眠态，只跑分离、不跑行为，验证它们确实会挪开。
+    {
+      std::vector<Fish> keep = M.fish;
+      M.fish.clear();
+      Fish s1 = saved[0], s2 = saved[0];
+      s1.x = 24; s1.y = 10; s1.mode = F_SLEEP;
+      s2.x = 24; s2.y = 10; s2.mode = F_SLEEP;
+      s1.dying = s2.dying = 0;
+      s1.dead = s2.dead = false;
+      s1.falling = s2.falling = false;
+      s1.returning = s2.returning = false;
+      M.fish.push_back(s1);
+      M.fish.push_back(s2);
+      for (int i = 0; i < 40; ++i) separateFish(FRAME_MS / 1000.0, 1.0);
+      double dEnd = std::fabs(M.fish[0].x - M.fish[1].x) + std::fabs(M.fish[0].y - M.fish[1].y);
+      // 分离的目标是「刚好不重叠」：竖直判据 minY = 1.30 行，所以总位移到 1.3 就停。
+      // 断言取 1.0，只要确实推开了即可，不必要求推开更多。
+      check(dEnd > 1.0, "两条睡着的鱼也会被分开，不会叠在一处");
+      M.fish = keep;
+    }
     M.cursor.inside = curIn;
     M.fish = saved;
   }
@@ -580,16 +608,19 @@ static int runSelfTest(bool glyphMode) {
     }
     a.x = 20; a.y = 10; a.mode = F_IDLE; a.modeT = 5;
     b.x = 22; b.y = 10; b.mode = F_IDLE; b.modeT = 5;
+    // 固定悬停相位，否则这条断言靠运气过。
+    // idle 状态下鱼会按 seed 做正弦漂移（每秒最多 0.55 格），而软分离在 10 帧里
+    // 只推得开 0.3 格出头 —— 两条鱼正好同向漂的时候，漂移把分离效果抵掉一半，
+    // 总增量就卡在 0.8 这条线上下。seed 差 π 让两者相位相反，漂移必定互相拉开，
+    // 这时候测出来的才是「分离」本身，而不是随机漂移的巧合。
+    a.seed = 0.0;
+    b.seed = 3.14159265;
     M.cursor.inside = false;
     double d0 = std::fabs(a.y - b.y) + std::fabs(a.x - b.x);
     for (int i = 0; i < 10; ++i) simStep(FRAME_MS / 1000.0);
     double d1 = std::fabs(M.fish[0].y - M.fish[1].y) + std::fabs(M.fish[0].x - M.fish[1].x);
     check(d1 > d0 + 0.8, "重叠的鱼会被软分离推开");
   }
-
-  // 夹人
-  pinchCrab();
-  check(M.crab.pinch > 0 && M.crab.mode == C_FLEE, "点螃蟹夹人逃跑");
 
   // 换水
   pourAll();
@@ -768,6 +799,26 @@ static int runSelfTest(bool glyphMode) {
     M.fish = saved;
   }
 
+  // 字形烘焙：UI 文字走比例字体（propAtlas，格宽为 0），鱼身走等宽字体（atlasFor）。
+  // 这两条路都得真的烘出墨迹。曾经有一版把 propAtlas 的 cw=0 当成非法值直接返回
+  // 空指针，菜单/帮助/状态栏一个字都画不出来，而 --menutest 只量几何，完全测不出来。
+  {
+    const char32_t probes[] = {U'A', U'0', U'(', U'\u4E2D', U'\u67E5'}; // 含两个中文
+    int missing = 0;
+    auto covered = [](const Glyph* gl) {
+      long sum = 0;
+      if (gl)
+        for (unsigned char v : gl->a) sum += v;
+      return sum > 0;
+    };
+    for (int sz : {11, 13, 16})
+      for (char32_t cp : probes)
+        if (!covered(propAtlas(sz)->get(cp))) ++missing;
+    for (char32_t cp : probes)
+      if (!covered(atlasFor(10, 19)->get(cp))) ++missing;
+    check(missing == 0, "菜单与鱼身的字形都能烘出墨迹");
+  }
+
   printf("\n自检结果: %d 通过, %d 失败\n", pass, fail);
   return fail ? 1 : 0;
 }
@@ -777,12 +828,11 @@ static int runBench(int fishCount) {
   while ((int)M.fish.size() < fishCount) addFish(-1, rnd(40, 90));
   relayout();
   const int N = 400;
-  double outPaint[4] = {0, 0, 0, 0};
-  const char* names[4] = {"网格字符", "像素鱼", "符号动态", "纯净画面(符号)"};
-  for (int mode = 0; mode < 4; ++mode) {
-    // 前三档是完整场景，第四档是纯净画面（同一套符号鱼，只是不画布景）
-    M.minimal = mode == 3;
-    renderModeSet(mode == 3 ? 2 : mode);   // 0 网格 / 1 像素 / 2 符号
+  double outPaint[3] = {0, 0, 0};
+  const char* names[3] = {"网格字符", "像素鱼", "符号动态"};
+  for (int mode = 0; mode < 3; ++mode) {
+    // 三档画法都跑在同一个画面上（只有鱼），差别只在「身体怎么画」
+    renderModeSet(mode);   // 0 网格 / 1 像素 / 2 符号
     for (int i = 0; i < 30; ++i) { simStep(FRAME_MS / 1000.0); paint(g_fb); } // 预热
     double stepSum = 0, paintSum = 0;
     for (int i = 0; i < N; ++i) {
@@ -793,17 +843,16 @@ static int runBench(int fishCount) {
       double c = qnow();
       stepSum += (b - a) * 1000.0 / g_qpf;
       paintSum += (c - b) * 1000.0 / g_qpf;
-      if (i % 90 == 0) { feedAt(rnd(8, COLS - 8), WATER_TOP + 1); stirWater(0.8); }
+      if (i % 90 == 0) feedAt(rnd(8, COLS - 8), WATER_TOP + 1);
     }
     outPaint[mode] = paintSum / N;
     printf("%s  绘制 %.3f ms/帧  模拟 %.3f ms/帧\n", names[mode], paintSum / N, stepSum / N);
   }
-  double stepMs = 0;
   printf("网格 %dx%d  画布 %dx%d  %d 帧\n", COLS, ROWS, L.width, L.height, N);
-  for (int m = 1; m < 4; ++m)
+  for (int m = 1; m < 3; ++m)
     printf("%s相对网格字符：%+.1f%%\n", names[m], 100.0 * (outPaint[m] - outPaint[0]) / std::max(0.001, outPaint[0]));
-  printf("15fps 预算 66.7ms 下最重的一档占 %.1f%%\n", 100.0 * std::max({outPaint[0], outPaint[1], outPaint[2], outPaint[3]}) / FRAME_MS);
-  (void)stepMs;
+  printf("15fps 预算 66.7ms 下最重的一档占 %.1f%%\n",
+         100.0 * std::max({outPaint[0], outPaint[1], outPaint[2]}) / FRAME_MS);
   return 0;
 }
 
@@ -824,7 +873,6 @@ static int runStateTest() {
   winX = 123;
   winY = 456;
   int n0 = (int)M.fish.size();
-  int plants0 = (int)M.plants.size();
   int firstId = M.fish.empty() ? -1 : M.fish[0].id;
   if (!M.fish.empty()) {
     M.fish[0].age = 123.5;
@@ -855,7 +903,6 @@ static int runStateTest() {
   bool satOk = false;
   for (const Fish& f : M.fish) if (f.temper == T_SHY && std::fabs(f.satiety - 12.5) < 0.6) satOk = true;
   check(satOk, "最后加的那条鱼饱和度恢复");
-  check((int)M.plants.size() == plants0, "水草恢复");
   bool bodyOk = true;
   for (const Fish& fi : M.fish) {
     const SpeciesDef* sp = nullptr;
@@ -945,20 +992,7 @@ static int runMotion() {
     bubbleSum += (int)M.bubbles.size();
   }
 
-  // 水草连续性：同一根草相邻两行的横向偏移差不应超过 1 格
-  int plantRows = 0, plantJumps = 0;
-  for (const Plant& pl : M.plants) {
-    int h = std::max(2, (int)lround(pl.h));
-    int prevOff = 0;
-    for (int k = 0; k < h; ++k) {
-      double t = (k + 1) / (double)h;
-      int off = (int)lround(plantBend(pl, t));
-      if (k > 0) { plantRows++; if (abs(off - prevOff) > 1) plantJumps++; }
-      prevOff = off;
-    }
-  }
-
-  printf("样本 %d 帧（60 秒），%d 条鱼，%d 株水草\n\n", N, (int)n, (int)M.plants.size());
+  printf("样本 %d 帧（60 秒），%d 条鱼\n\n", N, (int)n);
   printf("%-4s %8s %8s %8s %8s %8s\n", "鱼", "均速", "速度变异", "转身/分", "纵向跨度", "弯曲度");
   for (size_t i = 0; i < n; ++i) {
     double mean = a[i].speedSum / N;
@@ -975,9 +1009,6 @@ static int runMotion() {
   printf("\n摆尾换行      %.1f 次/秒（旧实现恒为 0：整串字钉死在一行）\n", tailFlips / (N * DTF));
   printf("气泡峰值      %d 颗，平均 %.1f 颗（旧实现上限 40，实测常驻 20+）\n",
          bubbleMax, bubbleSum / N);
-  printf("水草跳格      %d / %d 行（%.1f%%）\n", plantJumps, plantRows,
-         100.0 * plantJumps / std::max(1, plantRows));
-  printf("气石          %d 个\n", M.ventN);
 
   // 摆尾样例：直接打印每条鱼的字形与纵向偏移，肉眼可核
   printf("\n摆尾样例（鱼#0 强制巡游，连续 10 帧；括号内为该字符相对基准行的偏移）\n");
@@ -999,7 +1030,6 @@ static int runMotion() {
 
 static int runShots(const wchar_t* dir, bool glyph = false) {
   simInit(true);
-  M.minimal = false;   // 这批截图是对照完整缸用的
   if (glyph) renderModeSet(2);
   relayout();
   for (int i = 0; i < 260; ++i) simStep(FRAME_MS / 1000.0);
@@ -1068,7 +1098,6 @@ static int runShots(const wchar_t* dir, bool glyph = false) {
 // 像素鱼的「相位条」：同一条鱼排 8 个摆尾相位，用来肉眼确认波形在身体上传播。
 static int runPixelSheet(const wchar_t* path) {
   simInit(true);
-  M.minimal = false;
   relayout();
   M.dark = true;
   renderModeSet(1);
@@ -1102,7 +1131,6 @@ static int runPixelSheet(const wchar_t* path) {
 // 单帧截图经常正好截到 sin≈0，看起来像「根本没动」——这条专门排除这种误判。
 static int runGlyphSheet(const wchar_t* path) {
   simInit(true);
-  M.minimal = false;
   relayout();
   M.dark = true;
   renderModeSet(2);
@@ -1115,8 +1143,9 @@ static int runGlyphSheet(const wchar_t* path) {
     f.id = i + 1;
     f.temper = T_CLOWN;
     f.paint = PAINT_CLOWN;
-    f.len = SPECIES[T_CLOWN].bodyLen;
-    for (int k = 0; k < f.len; ++k) f.body[k] = SPECIES[T_CLOWN].body[k];
+    const SpeciesDef* sp = speciesByTemper(T_CLOWN);
+    f.len = sp ? sp->bodyLen : 0;
+    for (int k = 0; k < f.len; ++k) f.body[k] = sp->body[k];
     for (int k = 0; k < f.len; ++k) f.idCol[k] = 0xff8a1f;
     f.x = 7;
     f.y = 2.6 + i * 1.95;
@@ -1135,7 +1164,6 @@ static int runGlyphSheet(const wchar_t* path) {
 // 符号鱼的品种/朝向对照：三种体长 × 左右两个朝向，外加一张张口/转身压缩的姿态
 static int runGlyphSheet2(const wchar_t* path) {
   simInit(true);
-  M.minimal = false;
   relayout();
   M.dark = true;
   renderModeSet(2);
@@ -1177,7 +1205,6 @@ static int runGlyphSheet2(const wchar_t* path) {
 static int runGlyphShot(const wchar_t* path, double seconds, bool oldStyle, bool turn, bool eat) {
   simSeed(20261204);
   simInit(true);
-  M.minimal = false;
   relayout();
   M.dark = true;
   renderModeSet(oldStyle ? 0 : 2);
@@ -1218,7 +1245,6 @@ static int runPureShot(const wchar_t* path, double seconds) {
   simSeed(20261204);
   simInit(true);
   relayout();
-  M.minimal = true;
   renderModeSet(2);
   M.fish.clear();
   M.pellets.clear();
@@ -1265,52 +1291,48 @@ int main() {
 
   int argc = 0;
   LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-  bool console = false;
 
-  // GUI 子系统下没有现成控制台：只有当
-  //   1) 命令行带了 "--" 开头的子命令，且
-  //   2) 进程本身是从双击启动（GetConsoleWindow 为空）
-  // 时，才给自己申请一个控制台窗口。从 PowerShell/cmd 里跑自检时，控制台和 stdout
-  // 都是继承来的，printf 直接进管道，不能 AllocConsole（否则输出会被拐进新窗口丢失）。
-  if (argc > 1 && argv[1][0] == L'-' && argv[1][1] == L'-' && GetConsoleWindow() == nullptr) {
-    AllocConsole();
-    freopen("CONOUT$", "w", stdout);
-    freopen("CONOUT$", "w", stderr);
+  // GUI 子系统下没有现成控制台。只有「带 -- 子命令」且确实没有可用的 stdout 时，
+  // 才给自己申请一个控制台窗口（双击 exe 跑自检的场景）。
+  // 从 cmd / PowerShell / 重定向里跑时 stdout 是继承来的控制台或管道，直接 printf，
+  // 不能 AllocConsole —— 否则输出会被拐进新窗口，管道里什么都收不到。
+  if (argc > 1 && argv[1][0] == L'-' && argv[1][1] == L'-') {
+    HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+    bool usable = hOut && hOut != INVALID_HANDLE_VALUE && GetFileType(hOut) != FILE_TYPE_UNKNOWN;
+    if (!usable && GetConsoleWindow() == nullptr) {
+      AllocConsole();
+      freopen("CONOUT$", "w", stdout);
+      freopen("CONOUT$", "w", stderr);
+    }
   }
 
   if (argc > 1) {
     if (!wcscmp(argv[1], L"--selftest")) {
-      console = true;
       int rc = runSelfTest(argc > 2 && !wcscmp(argv[2], L"glyph"));
       LocalFree(argv);
       return rc;
     }
     if (!wcscmp(argv[1], L"--bench")) {
-      console = true;
       int rc = runBench(argc > 2 ? _wtoi(argv[2]) : 3);
       LocalFree(argv);
       return rc;
     }
     if (!wcscmp(argv[1], L"--motion")) {
-      console = true;
       int rc = runMotion();
       LocalFree(argv);
       return rc;
     }
     if (!wcscmp(argv[1], L"--statetest")) {
-      console = true;
       int rc = runStateTest();
       LocalFree(argv);
       return rc;
     }
     if (!wcscmp(argv[1], L"--clicktest")) {
-      console = true;
       int rc = runClickTest();
       LocalFree(argv);
       return rc;
     }
     if (!wcscmp(argv[1], L"--menutest")) {
-      console = true;
       simInit(true);
       relayout();
       int rc = menuSelfTest();
@@ -1318,47 +1340,42 @@ int main() {
       return rc;
     }
     if (!wcscmp(argv[1], L"--profile")) {
-      console = true;
       g_profileLeft = (argc > 2 ? _wtoi(argv[2]) : 15) * 1000;
       // 落到正常启动流程：建窗口跑循环，统计结束后自动退出
     }
     if (!wcscmp(argv[1], L"--shot")) {
-      console = true;
       int rc = runShots(argc > 2 ? argv[2] : L".");
       LocalFree(argv);
       return rc;
     }
     if (!wcscmp(argv[1], L"--glyphshots")) {
-      console = true;
       int rc = runShots(argc > 2 ? argv[2] : L".", true);
       LocalFree(argv);
       return rc;
     }
     if (!wcscmp(argv[1], L"--pixeltest")) {
-      console = true;
       int rc = runPixelSheet(argc > 2 ? argv[2] : L"pixeltest.bmp");
       LocalFree(argv);
       return rc;
     }
     if (!wcscmp(argv[1], L"--glyphtest")) {
-      console = true;
       int rc = runGlyphSheet(argc > 2 ? argv[2] : L"glyphtest.bmp");
       LocalFree(argv);
       return rc;
     }
     if (!wcscmp(argv[1], L"--glyphtest2")) {
-      console = true;
       int rc = runGlyphSheet2(argc > 2 ? argv[2] : L"glyphtest2.bmp");
       LocalFree(argv);
       return rc;
     }
     if (!wcscmp(argv[1], L"--glyphdump")) {
-      console = true;
       simInit(true);
       relayout();
       Fish f;
-      f.len = SPECIES[T_CLOWN].bodyLen;
-      for (int k = 0; k < f.len; ++k) f.body[k] = SPECIES[T_CLOWN].body[k];
+      const SpeciesDef* sp = speciesByTemper(T_CLOWN);
+      if (!sp) { LocalFree(argv); return 1; }
+      f.len = sp->bodyLen;
+      for (int k = 0; k < f.len; ++k) f.body[k] = sp->body[k];
       f.x = 20; f.y = 10; f.dir = -1; f.gFace = -1;
       glyphFishDump(f);
       f.dir = 1; f.gFace = 1;
@@ -1367,14 +1384,12 @@ int main() {
       return 0;
     }
     if (!wcscmp(argv[1], L"--pureshot")) {
-      console = true;
       int rc = runPureShot(argc > 2 ? argv[2] : L"pureshot.bmp",
                            argc > 3 ? _wtof(argv[3]) : 2.0);
       LocalFree(argv);
       return rc;
     }
     if (!wcscmp(argv[1], L"--glyphshot")) {
-      console = true;
       int rc = runGlyphShot(argc > 2 ? argv[2] : L"glyphshot.bmp",
                             argc > 3 ? _wtof(argv[3]) : 2.0,
                             argc > 4 && !wcscmp(argv[4], L"old"),

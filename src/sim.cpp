@@ -1,12 +1,11 @@
 // 模拟层 · 主调度
 // 职责：simStep() 主循环、simInit() 初始化、stateSave/stateLoad 存档、
 //       renderModeSet/Get 画法切换。
-// 行为细节在 sim-fish.cpp / sim-crab.cpp / sim-env.cpp；常量与工具在 sim-core.cpp。
+// 行为细节在 sim-fish.cpp / sim-env.cpp；常量与工具在 sim-core.cpp。
 #include "aq.h"
 
 // 由 sim-fish.cpp / sim-env.cpp 暴露
 void stepFish(Fish& f, double dt);
-void stepCrab(double dt);
 void simStepEntities(double dt);
 void stepReproduce(double dt);
 
@@ -29,6 +28,12 @@ void simStep(double dt) {
     // 符号鱼的视觉状态（张口/呼吸/眨眼/转身/吐泡）只跟画法有关，像素鱼模式下跳过
     if (!M.pixelFish && M.glyphMotion) glyphFishStep(f, dt);
   }
+
+  // 再跑一遍分离（强度低一些，只做收尾）。
+  // 追食是直接改 f.x/f.y 的、并且在 stepFish 里就 return 了，会把 simStepEntities
+  // 那一遍分离的结果整个盖掉 —— 两条鱼抢食时就是这么叠着游过去的。
+  // 这里补一次轻推，把那部分位置修正回来，又不会让鱼看起来被猛地弹开。
+  separateFish(dt, 0.90);
 
   // 繁殖：放在主循环末尾，保证每条鱼都已完成本帧的行为更新
   stepReproduce(dt);
@@ -71,24 +76,16 @@ void simInit(bool fresh) {
   loadSpeciesFromJson();
 
   M.fish.clear();
-  M.plants.clear();
   M.pellets.clear();
   M.bubbles.clear();
   M.hearts.clear();
-  M.puffs.clear();
   M.breedCd = 0;
   M.deathGlyphs.clear();
   if (!fresh && stateLoad()) {
     // 有存档就严格按存档恢复：用户「捞走」某条鱼后，下一次启动不应该又被补回来。
     // 鱼的位置/朝向/行为模式等个体状态已随存档写回，重启后能接着游。
-    seedDust();
-    seedVents();
     return;
   }
-  M.sandSeed = rndi(1, 999);
-  seedPlants();
-  seedDust();
-  seedVents();
   // 首次启动（无存档）：保证开局就是 4 条不同品种的鱼。
   // 按品种表下标逐个出生，默认配置正好 4 种，就是 4 条互不相同的鱼。
   int kinds = std::min(4, (int)SPECIES.size());
@@ -100,8 +97,6 @@ void simInit(bool fresh) {
     fi.growth = rnd(0.35, 0.95);
     fi.age = fi.lifespan * rnd(0.0, 0.30);
   }
-  M.crab.x = rnd(2.5, 30);
-  for (int i = 0; i < 2; ++i) spawnBubble(rnd(3, COLS - 4), rnd(WATER_TOP + 2, WATER_BOTTOM));
 }
 
 // ---------------------------------------------------------------- 存档
@@ -115,11 +110,9 @@ void stateSave() {
   fprintf(f, "scanline=%d\n", M.scanline ? 1 : 0);
   fprintf(f, "pixel=%d\n", M.pixelFish ? 1 : 0);
   fprintf(f, "gmotion=%d\n", M.glyphMotion ? 1 : 0);
-  fprintf(f, "minimal=%d\n", M.minimal ? 1 : 0);
   fprintf(f, "death=%d\n", M.deathRule);
   fprintf(f, "bodyOrder=head\n"); // body 字段的书写方向；读档时鱼身已一律按品种表重建，这行只给老版本/人看
   fprintf(f, "pos=%d,%d\n", winX, winY);
-  fprintf(f, "sand=%d\n", M.sandSeed);
   fprintf(f, "breed=%.1f\n", M.breedCd);
   fprintf(f, "fishCount=%d\n", (int)M.fish.size());
   for (const Fish& fi : M.fish) {
@@ -150,9 +143,6 @@ void stateSave() {
             fi.age, fi.lifespan, fi.growth,               // 26-28 年龄/寿命/成长度
             fi.mood, fi.affinity, fi.reproduceCd);        // 29-31 心情/亲密/繁殖冷却
   }
-  for (const Plant& p : M.plants)
-    fprintf(f, "plant=%.2f|%.2f|%d|%.2f|%.2f|%d|%d|%d|%.2f\n",
-            p.x, p.h, p.tone, p.amp, p.rate, p.buds, p.kind, p.layer, p.lean);
   fclose(f);
 }
 
@@ -163,14 +153,9 @@ void renderModeSet(int m) {
 
 int renderModeGet() { return M.pixelFish ? 1 : (M.glyphMotion ? 2 : 0); }
 
-// 按 temper 找品种。品种表的下标和 temper 没有对应关系（配置里可以任意排序），
+// 按 temper 找品种：speciesByTemper() 在 sim-core.cpp。
+// 品种表的下标和 temper 没有对应关系（配置里可以任意排序），
 // 拿下标当 temper 用会取到别的品种，颜色、鱼身全跟着错。
-static const SpeciesDef* speciesForTemper(int t) {
-  for (const SpeciesDef& s : SPECIES)
-    if ((int)s.temper == t) return &s;
-  int i = std::max(0, std::min(t, (int)SPECIES.size() - 1));
-  return &SPECIES[i];
-}
 
 // 按存档里的「配色模式 + 主色」重建身份色表。老存档没有这两项时给默认（单色）。
 // 出生时的精确 accent 颜色没有逐个存，这里按模式近似还原，主色调保持不变即可。
@@ -202,7 +187,6 @@ bool stateLoad() {
   if (!f) return false;
   char line[512];
   bool any = false;
-  bool hasMinimal = false;
   while (fgets(line, sizeof(line), f)) {
     if (!strncmp(line, "size=", 5)) { M.sizeIdx = atoi(line + 5); any = true; }
     else if (!strncmp(line, "bg=", 3)) M.bgMode = std::max(0, std::min(2, atoi(line + 3)));
@@ -211,10 +195,12 @@ bool stateLoad() {
     else if (!strncmp(line, "scanline=", 9)) M.scanline = atoi(line + 9) != 0;
     else if (!strncmp(line, "pixel=", 6)) M.pixelFish = atoi(line + 6) != 0;
     else if (!strncmp(line, "gmotion=", 8)) M.glyphMotion = atoi(line + 8) != 0;
-    else if (!strncmp(line, "minimal=", 8)) { M.minimal = atoi(line + 8) != 0; hasMinimal = true; }
+    // minimal= / sand= / plant= 是旧格式留下的行：现在画面固定只有鱼，读到直接忽略
+    // （不报错也不迁移，老存档照样能开）
+    else if (!strncmp(line, "minimal=", 8)) { }
     else if (!strncmp(line, "death=", 6)) M.deathRule = std::max(0, std::min(2, atoi(line + 6)));
     else if (!strncmp(line, "pos=", 4)) sscanf(line + 4, "%d,%d", &winX, &winY);
-    else if (!strncmp(line, "sand=", 5)) M.sandSeed = atoi(line + 5);
+    else if (!strncmp(line, "sand=", 5)) { }
     else if (!strncmp(line, "breed=", 6)) M.breedCd = clampd(atof(line + 6), 0, 600);
     else if (!strncmp(line, "fishCount=", 10)) { /* 只作参考，实际按 fish= 行重建 */ }
     else if (!strncmp(line, "fish=", 5)) {
@@ -241,7 +227,7 @@ bool stateLoad() {
         fi.temper = (Temper)std::max(0, std::min(3, temper));
         // 外观一律从品种表现取：species.json 才是「这条鱼长什么样」的唯一出处。
         // 存档里的 body 只是写入那一刻的样子，配置改过就不能再拿它画。
-        const SpeciesDef* sp = speciesForTemper((int)fi.temper);
+        const SpeciesDef* sp = speciesByTemper((int)fi.temper);
         fi.len = std::max(2, std::min(12, sp->bodyLen));
         for (int i = 0; i < fi.len; ++i) fi.body[i] = sp->body[i];
         fi.base = sp->base;
@@ -286,33 +272,15 @@ bool stateLoad() {
         if ((int)M.fish.size() < FISH_MAX) { M.fish.push_back(fi); any = true; }
       }
     } else if (!strncmp(line, "plant=", 6)) {
-      Plant p;
-      // 老存档只有 6 个字段：kind/layer/lean 用默认值补上，保证能读
-      int kind = 0, layer = 1;
-      double lean = 0;
-      int got = sscanf(line + 6, "%lf|%lf|%d|%lf|%lf|%d|%d|%d|%lf",
-                       &p.x, &p.h, &p.tone, &p.amp, &p.rate, &p.buds, &kind, &layer, &lean);
-      if (got >= 6) {
-        if (got >= 9) { p.kind = kind; p.layer = layer; p.lean = lean; }
-        M.plants.push_back(p);
-        any = true;
-      }
+      // 水草已移除，旧存档里的 plant= 行直接跳过
     }
   }
   fclose(f);
-  // 老存档没有 minimal 这一行：那时默认画法是「像素鱼 + 完整缸」。
-  // 直接沿用会把用户永远留在旧画面上，所以这里做一次性迁移 ——
-  // 老存档升级成「纯净画面 + 符号鱼」；用户之后自己关掉，就会写成 minimal=0。
-  if (!hasMinimal) {
-    M.minimal = true;
-    renderModeSet(2);
-  }
   // 老存档可能两个开关注都是 1（那时像素鱼会静默压掉符号动态），统一归到符号鱼
   if (M.pixelFish && M.glyphMotion) renderModeSet(2);
   // 老存档没有 bg= 这一行（那时只有 dark 二档）：dark=0 用户当初用的是「全透明」，
   // 映射到新三档的全透明(2)；dark=1 保持深色(0)。新存档有 bg= 行就以它为准。
   M.dark = (M.bgMode != 2);
   if (M.fish.empty()) return false;
-  if (M.plants.empty()) seedPlants();
   return any;
 }

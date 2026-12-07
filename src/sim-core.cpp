@@ -74,6 +74,17 @@ void initDefaultSpecies() {
   SPECIES.push_back(sp);
 }
 
+// 按性格取品种。品种表是照着 species.json 的书写顺序排的，跟 temper 值无关，
+// 所以 temper 不能直接当索引 —— 早先调试工具里写 SPECIES[T_CLOWN] 就取错了品种，
+// 只因为那会儿第 4 个品种和 clown 的体形恰好一样，才一直没露馅。
+// 找不到就按老规矩取最后一个兜底，和模拟层既有行为一致。
+const SpeciesDef* speciesByTemper(int t) {
+  if (SPECIES.empty()) return nullptr;
+  for (const SpeciesDef& s : SPECIES)
+    if ((int)s.temper == t) return &s;
+  return &SPECIES[std::max(0, std::min(t, (int)SPECIES.size() - 1))];
+}
+
 BodySize bodySizeFor(int len) {
   switch (len) {
     case 2: return {2, 3, 0.6, 0.50, 0.61, 1.05};
